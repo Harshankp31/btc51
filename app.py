@@ -3,11 +3,12 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Backtest — Loss Streak & DD Days", layout="wide")
-st.title("BTCUSDT — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
+st.set_page_config(page_title="BTC Backtest — Partial Booking", layout="wide")
+st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (Partial TP: 50% @ 1:1, 25% @ 1:2, 25% @ 1:2.5)")
 
-EMA_LEN = 200
-RR_MULT = 2.5
+RR_1 = 1.0
+RR_2 = 2.0
+RR_3 = 2.5
 
 years_opt = st.selectbox("Target History (Years)", [1, 2, 3, 5], index=3)
 chunk_days = st.slider("Fetch Chunk Size (Days)", 7, 30, 15, step=1)
@@ -16,8 +17,8 @@ zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.10, 3.00, 1.00, step=0.05)
 min_sl = st.number_input("Min SL (pts)", min_value=10.0, value=60.0, step=10.0)
 max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=2000.0, step=50.0)
 cap_start = st.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
-qty_btc = st.number_input("Qty (BTC)", min_value=0.001, value=0.1, step=0.01)
-run_btn = st.button("Fetch & Run Backtest", type="primary")
+qty_btc = st.number_input("Total Qty (BTC)", min_value=0.004, value=0.1, step=0.01)
+run_btn = st.button("Fetch & Run Partial Backtest", type="primary")
 
 
 def normalize_3m(rows):
@@ -124,58 +125,44 @@ def build_m15_setup_map(df: pd.DataFrame, fvg_win: int):
       .agg({"o": "first", "h": "max", "l": "min", "c": "last"})
       .dropna()
   )
-  m15["ema200"] = m15["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  m15["up_bias"] = (m15["c"] > m15["ema200"]).shift(1)
-  m15["ema_ref"] = m15["ema200"].shift(1)
-
-  latest_ema = float(m15["ema200"].iloc[-1]) if len(m15) > 0 else 0.0
-  latest_close = float(m15["c"].iloc[-1]) if len(m15) > 0 else 0.0
-  latest_bias = "BULLISH" if latest_close > latest_ema else "BEARISH"
 
   ts_list = m15.index.tolist()
   h_arr = m15["h"].tolist()
   l_arr = m15["l"].tolist()
-  up_arr = m15["up_bias"].tolist()
-  ema_arr = m15["ema_ref"].tolist()
 
   setup_map = {}
   for j in range(max(4, fvg_win + 2), len(m15)):
-    b_val = up_arr[j]
-    ema_val = ema_arr[j]
-    if pd.isna(b_val) or pd.isna(ema_val):
-      continue
-    up_f = bool(b_val)
-    ema_f = float(ema_val)
     start_k = max(2, j - fvg_win)
 
-    if up_f:
-      fvg_idx = None
-      for k in range(j - 1, start_k - 1, -1):
-        if h_arr[k - 2] < l_arr[k]:
-          fvg_idx = k
-          break
-      if fvg_idx is None:
-        setup_map[pd.Timestamp(ts_list[j])] = (True, False, 0.0, 0.0, ema_f)
-      else:
-        sw_l = float(min(l_arr[max(0, fvg_idx - 3) : fvg_idx + 1]))
-        sw_h = float(max(h_arr[fvg_idx:j]))
-        fib_05 = sw_l + 0.5 * (sw_h - sw_l)
-        setup_map[pd.Timestamp(ts_list[j])] = (True, True, fib_05, sw_l, ema_f)
-    else:
-      fvg_idx = None
-      for k in range(j - 1, start_k - 1, -1):
-        if l_arr[k - 2] > h_arr[k]:
-          fvg_idx = k
-          break
-      if fvg_idx is None:
-        setup_map[pd.Timestamp(ts_list[j])] = (False, False, 0.0, 0.0, ema_f)
-      else:
-        sw_h = float(max(h_arr[max(0, fvg_idx - 3) : fvg_idx + 1]))
-        sw_l = float(min(l_arr[fvg_idx:j]))
-        fib_05 = sw_h - 0.5 * (sw_h - sw_l)
-        setup_map[pd.Timestamp(ts_list[j])] = (False, True, fib_05, sw_h, ema_f)
+    bull_fvg_idx = None
+    for k in range(j - 1, start_k - 1, -1):
+      if h_arr[k - 2] < l_arr[k]:
+        bull_fvg_idx = k
+        break
 
-  return setup_map, latest_ema, latest_close, latest_bias
+    bear_fvg_idx = None
+    for k in range(j - 1, start_k - 1, -1):
+      if l_arr[k - 2] > h_arr[k]:
+        bear_fvg_idx = k
+        break
+
+    buy_setup = None
+    if bull_fvg_idx is not None:
+      sw_l = float(min(l_arr[max(0, bull_fvg_idx - 3) : bull_fvg_idx + 1]))
+      sw_h = float(max(h_arr[bull_fvg_idx:j]))
+      fib_05_buy = sw_l + 0.5 * (sw_h - sw_l)
+      buy_setup = (fib_05_buy, sw_l)
+
+    sell_setup = None
+    if bear_fvg_idx is not None:
+      sw_h = float(max(h_arr[max(0, bear_fvg_idx - 3) : bear_fvg_idx + 1]))
+      sw_l = float(min(l_arr[bear_fvg_idx:j]))
+      fib_05_sell = sw_h - 0.5 * (sw_h - sw_l)
+      sell_setup = (fib_05_sell, sw_h)
+
+    setup_map[pd.Timestamp(ts_list[j])] = (buy_setup, sell_setup)
+
+  return setup_map
 
 
 def check_buy_3m(i, o, h, l, c, fib_05, sw_l, buf_pct):
@@ -253,11 +240,19 @@ def calc_streak_and_dd_days(logs_df: pd.DataFrame):
   return max_loss_streak, round(max_streak_days, 1), round(max_dd_days, 1)
 
 
-def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, sl_max: float, start_bal: float, qty: float):
+def run_partial_backtest(
+    df: pd.DataFrame,
+    fvg_win: int,
+    buf_pct: float,
+    sl_min: float,
+    sl_max: float,
+    start_bal: float,
+    qty: float,
+):
   if df is None or len(df) < max(fvg_win * 5, 30):
-    return pd.DataFrame(), float(start_bal), 0.0, 0.0, 0.0, 0.0, "N/A", 0, 0.0, 0.0
+    return pd.DataFrame(), float(start_bal), 0.0, 0.0, 0, 0.0, 0.0
 
-  setup_map, latest_ema, latest_close, latest_bias = build_m15_setup_map(df, fvg_win)
+  setup_map = build_m15_setup_map(df, fvg_win)
   o = df["o"].tolist()
   h = df["h"].tolist()
   l = df["l"].tolist()
@@ -279,13 +274,16 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
   side = ""
   entry_px = 0.0
   sl_px = 0.0
-  tp_px = 0.0
   sl_dist = 0.0
-  trade_ema = 0.0
+  rem_qty = 0.0
+  booked_1 = False
+  booked_2 = False
 
-  def record_close(idx_i, res_lbl, pts_val):
+  def record_leg(idx_i, leg_lbl, pts_val, leg_qty):
     nonlocal bal, peak_bal, max_dd_usd, cum_pts, peak_pts, max_dd_pts
-    pnl = pts_val * qty
+    if leg_qty <= 0:
+      return
+    pnl = pts_val * leg_qty
     bal += pnl
     cum_pts += pts_val
 
@@ -306,11 +304,10 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
         "Time": dt_str[idx_i],
         "Year": dt_str[idx_i][:4],
         "Side": side,
-        "EMA 200": round(trade_ema, 1),
+        "Qty": round(leg_qty, 4),
         "Entry": round(entry_px, 1),
         "SL": round(sl_px, 1),
-        "TP": round(tp_px, 1),
-        "Result": res_lbl,
+        "Leg": leg_lbl,
         "Pts": round(pts_val, 1),
         "Cum Pts": round(cum_pts, 1),
         "DD Pts": round(dd_pts, 1),
@@ -321,38 +318,123 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
 
   for i in range(8, len(df)):
     if in_pos:
-      hit_sl = (l[i] <= sl_px) if side == "BUY" else (h[i] >= sl_px)
-      hit_tp = (h[i] >= tp_px) if side == "BUY" else (l[i] <= tp_px)
-      if hit_sl:
-        record_close(i, "SL", -sl_dist)
-        in_pos = False
-      elif hit_tp:
-        record_close(i, "TP_2.5R", sl_dist * RR_MULT)
-        in_pos = False
+      if side == "BUY":
+        tp1_px = entry_px + sl_dist * RR_1
+        tp2_px = entry_px + sl_dist * RR_2
+        tp3_px = entry_px + sl_dist * RR_3
+
+        if l[i] <= sl_px and rem_qty > 0:
+          record_leg(i, "SL", -sl_dist, rem_qty)
+          rem_qty = 0.0
+          in_pos = False
+          continue
+
+        if h[i] >= tp3_px and rem_qty > 0:
+          if not booked_1:
+            q1 = min(qty * 0.50, rem_qty)
+            record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+            rem_qty -= q1
+            booked_1 = True
+          if not booked_2:
+            q2 = min(qty * 0.25, rem_qty)
+            record_leg(i, "TP_2R_25%", sl_dist * RR_2, q2)
+            rem_qty -= q2
+            booked_2 = True
+          if rem_qty > 0:
+            record_leg(i, "TP_2.5R_25%", sl_dist * RR_3, rem_qty)
+            rem_qty = 0.0
+          in_pos = False
+          continue
+
+        if (not booked_2) and h[i] >= tp2_px and rem_qty > 0:
+          if not booked_1:
+            q1 = min(qty * 0.50, rem_qty)
+            record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+            rem_qty -= q1
+            booked_1 = True
+          q2 = min(qty * 0.25, rem_qty)
+          record_leg(i, "TP_2R_25%", sl_dist * RR_2, q2)
+          rem_qty -= q2
+          booked_2 = True
+
+        if (not booked_1) and h[i] >= tp1_px and rem_qty > 0:
+          q1 = min(qty * 0.50, rem_qty)
+          record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+          rem_qty -= q1
+          booked_1 = True
+
+      else:
+        tp1_px = entry_px - sl_dist * RR_1
+        tp2_px = entry_px - sl_dist * RR_2
+        tp3_px = entry_px - sl_dist * RR_3
+
+        if h[i] >= sl_px and rem_qty > 0:
+          record_leg(i, "SL", -sl_dist, rem_qty)
+          rem_qty = 0.0
+          in_pos = False
+          continue
+
+        if l[i] <= tp3_px and rem_qty > 0:
+          if not booked_1:
+            q1 = min(qty * 0.50, rem_qty)
+            record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+            rem_qty -= q1
+            booked_1 = True
+          if not booked_2:
+            q2 = min(qty * 0.25, rem_qty)
+            record_leg(i, "TP_2R_25%", sl_dist * RR_2, q2)
+            rem_qty -= q2
+            booked_2 = True
+          if rem_qty > 0:
+            record_leg(i, "TP_2.5R_25%", sl_dist * RR_3, rem_qty)
+            rem_qty = 0.0
+          in_pos = False
+          continue
+
+        if (not booked_2) and l[i] <= tp2_px and rem_qty > 0:
+          if not booked_1:
+            q1 = min(qty * 0.50, rem_qty)
+            record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+            rem_qty -= q1
+            booked_1 = True
+          q2 = min(qty * 0.25, rem_qty)
+          record_leg(i, "TP_2R_25%", sl_dist * RR_2, q2)
+          rem_qty -= q2
+          booked_2 = True
+
+        if (not booked_1) and l[i] <= tp1_px and rem_qty > 0:
+          q1 = min(qty * 0.50, rem_qty)
+          record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+          rem_qty -= q1
+          booked_1 = True
+
       continue
 
-    info = setup_map.get(m15_keys[i])
-    if info is None:
+    pair = setup_map.get(m15_keys[i])
+    if pair is None:
       continue
-    up_bias, has_fvg, fib_05, sw_ref, ema_val = info
-    if not has_fvg:
-      continue
+    buy_setup, sell_setup = pair
 
-    if up_bias:
-      sig = check_buy_3m(i, o, h, l, c, fib_05, sw_ref, buf_pct)
+    opened = False
+    if buy_setup is not None:
+      fib_05_b, sw_l_b = buy_setup
+      sig = check_buy_3m(i, o, h, l, c, fib_05_b, sw_l_b, buf_pct)
       if sig is not None:
         ep, raw_sl = sig
         raw_d = ep - raw_sl
         if raw_d >= sl_min:
           d_use = min(sl_max, raw_d)
-          in_pos, side = True, "BUY"
+          in_pos, side, opened = True, "BUY", True
           entry_px = ep
           sl_px = ep - d_use
-          tp_px = ep + (d_use * RR_MULT)
           sl_dist = d_use
-          trade_ema = ema_val
-    else:
-      sig = check_sell_3m(i, o, h, l, c, fib_05, sw_ref, buf_pct)
+          rem_qty = float(qty)
+          booked_1 = False
+          booked_2 = False
+
+    if (not opened) and (sell_setup is not None):
+      fib_05_s, sw_h_s = sell_setup
+      sig = check_sell_3m(i, o, h, l, c, fib_05_s, sw_h_s, buf_pct)
       if sig is not None:
         ep, raw_sl = sig
         raw_d = raw_sl - ep
@@ -361,24 +443,14 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
           in_pos, side = True, "SELL"
           entry_px = ep
           sl_px = ep + d_use
-          tp_px = ep - (d_use * RR_MULT)
           sl_dist = d_use
-          trade_ema = ema_val
+          rem_qty = float(qty)
+          booked_1 = False
+          booked_2 = False
 
   out_df = pd.DataFrame(logs)
   max_ls, max_ls_days, max_dd_days = calc_streak_and_dd_days(out_df)
-  return (
-      out_df,
-      bal,
-      max_dd_pts,
-      max_dd_usd,
-      latest_ema,
-      latest_close,
-      latest_bias,
-      max_ls,
-      max_ls_days,
-      max_dd_days,
-  )
+  return out_df, bal, max_dd_pts, max_dd_usd, max_ls, max_ls_days, max_dd_days
 
 
 if run_btn:
@@ -389,18 +461,7 @@ if run_btn:
     st.error(f"Data load nathi thayo: {info_msg}")
     st.stop()
 
-  (
-      res,
-      end_bal,
-      max_dd_pts,
-      max_dd_usd,
-      latest_ema,
-      latest_close,
-      latest_bias,
-      max_ls,
-      max_ls_days,
-      max_dd_days,
-  ) = run_backtest(
+  res, end_bal, max_dd_pts, max_dd_usd, max_ls, max_ls_days, max_dd_days = run_partial_backtest(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -413,25 +474,25 @@ if run_btn:
       f"{info_msg} | From {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | 3m Bars: {len(df)}"
   )
 
-  m1, m2, m3 = st.columns(3)
-  m1.metric("15m EMA 200", round(latest_ema, 1))
-  m2.metric("Max Loss Streak (Trades)", max_ls)
-  m3.metric("Max Loss Streak (Days)", max_ls_days)
-
   if res.empty:
-    st.warning("Aa data ma koi closed trade malya nathi.")
+    st.warning("Aa data ma koi closed trade leg malya nathi.")
     st.stop()
 
   wins = int((res["Pts"] > 0).sum())
   c1, c2, c3, c4, c5 = st.columns(5)
-  c1.metric("Total Trades", len(res))
-  c2.metric("Win Rate %", round(wins / len(res) * 100, 1))
+  c1.metric("Total Legs", len(res))
+  c2.metric("Win Legs %", round(wins / len(res) * 100, 1))
   c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
   c4.metric("Max Drawdown (Pts)", round(max_dd_pts, 1))
   c5.metric("Max DD Duration (Days)", max_dd_days)
 
+  d1, d2, d3 = st.columns(3)
+  d1.metric("Max Loss Streak (Legs)", max_ls)
+  d2.metric("Max Loss Streak (Days)", max_ls_days)
+  d3.metric("Max Drawdown ($)", round(max_dd_usd, 2))
+
   st.subheader("Cumulative Points Curve")
   st.line_chart(res.set_index("Time")["Cum Pts"])
 
-  st.subheader("Recent Trade Log")
-  st.dataframe(res.drop(columns=["_dt", "Year"]).tail(50), hide_index=True, use_container_width=True)
+  st.subheader("Partial Booking Trade Log")
+  st.dataframe(res.drop(columns=["_dt", "Year"]).tail(60), hide_index=True, use_container_width=True)
