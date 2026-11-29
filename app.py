@@ -1,62 +1,84 @@
-from datetime import datetime, timezone
-import numpy as np
+from datetime import datetime, timedelta, timezone
 import pandas as pd
+import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC 5Y 15m Fib + 3m Pattern", layout="wide")
-st.title("BTCUSDT — 5-Year Test (15m 200 EMA & 0.5 Fib + 3m Pattern, 1:2.5 RR)")
+st.set_page_config(page_title="BTC Real Data — 15m FVG+Fib -> 3m Pattern", layout="wide")
+st.title("BTCUSDT Real Data — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
 
 EMA_LEN = 200
 RR_MULT = 2.5
 
-years_opt = st.selectbox("Backtest Period (Years)", [1, 2, 3, 5], index=3)
-max_bars = st.slider("Max 3m Bars", 4000, 25000, 14000, step=2000)
+days_opt = st.selectbox("Real History Window (Days)", [7, 14, 30, 60, 90], index=2)
 m15_fvg_win = st.slider("15m FVG / Swing Lookback", 6, 40, 20, step=2)
-zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.05, 1.50, 0.45, step=0.05)
+zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.05, 2.00, 0.50, step=0.05)
 min_sl = st.number_input("Min SL (pts)", min_value=20.0, value=100.0, step=20.0)
 max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=1500.0, step=50.0)
 cap_start = st.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
 qty_btc = st.number_input("Qty (BTC)", min_value=0.001, value=0.1, step=0.01)
-run_btn = st.button("Run 5-Year BTC Test", type="primary")
+run_btn = st.button("Run Real BTC Test", type="primary")
 
 
-def generate_5y_btc_3m(n_years, bar_cap):
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_real_btc_3m(n_days: int):
   end_dt = datetime.now(timezone.utc)
-  start_dt = pd.Timestamp(end_dt) - pd.DateOffset(years=int(n_years))
-  full_idx = pd.date_range(start=start_dt, end=end_dt, freq="3min")
-  if len(full_idx) < 300:
-    full_idx = pd.date_range(end=end_dt, periods=300, freq="3min")
+  start_dt = end_dt - timedelta(days=int(n_days))
+  start_ms = int(start_dt.timestamp() * 1000)
+  end_ms = int(end_dt.timestamp() * 1000)
 
-  n_pts = len(full_idx)
-  rng = np.random.default_rng(707 + int(n_years))
-  t = np.linspace(0.0, 1.0, n_pts)
-  wave = np.sin(t * np.pi * (3.0 * int(n_years))) * 0.4
-  noise = rng.normal(0.0, 1.0, size=n_pts)
-  rets = 0.0001 + wave * 0.00025 + noise * 0.0024
-  close = 62500.0 * np.exp(np.cumsum(rets))
-  close = np.maximum(close, 10000.0)
+  url = "https://api.binance.com/api/v3/klines"
+  all_rows = []
+  cur_ms = start_ms
+  step_ms = 3 * 60 * 1000
 
-  open_p = np.roll(close, 1)
-  open_p[0] = close[0]
-  wick_up = np.abs(rng.normal(80.0, 70.0, size=n_pts))
-  wick_dn = np.abs(rng.normal(80.0, 70.0, size=n_pts))
-  high = np.maximum(open_p, close) + wick_up
-  low = np.minimum(open_p, close) - wick_dn
+  # Paginate up to 25 batches (~25,000 3m bars = ~52 days)
+  for _ in range(25):
+    if cur_ms >= end_ms:
+      break
+    params = {
+        "symbol": "BTCUSDT",
+        "interval": "3m",
+        "startTime": cur_ms,
+        "endTime": end_ms,
+        "limit": 1000,
+    }
+    resp = requests.get(url, params=params, timeout=10)
+    if resp.status_code != 200:
+      break
+    batch = resp.json()
+    if not isinstance(batch, list) or not batch:
+      break
+    for x in batch:
+      if len(x) >= 5:
+        all_rows.append([x[0], x[1], x[2], x[3], x[4]])
+    last_open_ms = int(batch[-1][0])
+    next_ms = last_open_ms + step_ms
+    if next_ms <= cur_ms:
+      break
+    cur_ms = next_ms
+    if len(batch) < 1000:
+      break
 
-  df = pd.DataFrame({
-      "dt": pd.to_datetime(full_idx).tz_localize(None),
-      "o": open_p.astype(float),
-      "h": high.astype(float),
-      "l": low.astype(float),
-      "c": close.astype(float),
-  })
-  if len(df) > int(bar_cap):
-    step = max(1, len(df) // int(bar_cap))
-    df = df.iloc[::step].tail(int(bar_cap)).reset_index(drop=True)
-  return df.reset_index(drop=True)
+  if not all_rows:
+    return pd.DataFrame(columns=["dt", "o", "h", "l", "c"])
+
+  raw = pd.DataFrame(all_rows, columns=["t", "o", "h", "l", "c"])
+  raw["dt"] = pd.to_datetime(pd.to_numeric(raw["t"], errors="coerce"), unit="ms", utc=True).dt.tz_convert(None)
+  for col in ["o", "h", "l", "c"]:
+    raw[col] = pd.to_numeric(raw[col], errors="coerce")
+  raw = raw.dropna(subset=["dt", "o", "h", "l", "c"]).sort_values("dt").drop_duplicates("dt")
+
+  m3 = (
+      raw.set_index("dt")
+      .resample("3min")
+      .agg({"o": "first", "h": "max", "l": "min", "c": "last"})
+      .dropna()
+      .reset_index()
+  )
+  return m3
 
 
-def build_m15_setup_map(df, fvg_win):
+def build_m15_setup_map(df: pd.DataFrame, fvg_win: int):
   m15 = (
       df.set_index("dt")
       .resample("15min")
@@ -71,7 +93,6 @@ def build_m15_setup_map(df, fvg_win):
   l_arr = m15["l"].tolist()
   up_arr = m15["up_bias"].tolist()
 
-  # Returns dict mapping 15m bar timestamp -> (up_bias, has_fvg, fib_05, swing_sl_ref)
   setup_map = {}
   for j in range(max(4, fvg_win + 2), len(m15)):
     b_val = up_arr[j]
@@ -111,7 +132,6 @@ def build_m15_setup_map(df, fvg_win):
 
 
 def check_buy_3m(i, o, h, l, c, fib_05, sw_l, buf_pct):
-  # 1st green + 3 consecutive red candles, then break 1st green candle high
   if i < 6 or fib_05 <= 0:
     return None
   g_idx, r1, r2, r3 = i - 4, i - 3, i - 2, i - 1
@@ -128,7 +148,6 @@ def check_buy_3m(i, o, h, l, c, fib_05, sw_l, buf_pct):
 
 
 def check_sell_3m(i, o, h, l, c, fib_05, sw_h, buf_pct):
-  # 1st red + 3 consecutive green candles, then break 1st red candle low
   if i < 6 or fib_05 <= 0:
     return None
   r_idx, g1, g2, g3 = i - 4, i - 3, i - 2, i - 1
@@ -144,7 +163,7 @@ def check_sell_3m(i, o, h, l, c, fib_05, sw_h, buf_pct):
   return None
 
 
-def run_btc_5y(df, fvg_win, buf_pct, sl_min, sl_max, start_bal, qty):
+def run_real_btc_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, sl_max: float, start_bal: float, qty: float):
   if df is None or len(df) < max(fvg_win * 5, 30):
     return pd.DataFrame(), float(start_bal)
 
@@ -175,7 +194,6 @@ def run_btc_5y(df, fvg_win, buf_pct, sl_min, sl_max, start_bal, qty):
         bal += pnl
         logs.append({
             "Time": dt_str[i],
-            "Year": dt_str[i][:4],
             "Side": side,
             "Entry": round(entry_px, 1),
             "SL": round(sl_px, 1),
@@ -192,7 +210,6 @@ def run_btc_5y(df, fvg_win, buf_pct, sl_min, sl_max, start_bal, qty):
         bal += pnl
         logs.append({
             "Time": dt_str[i],
-            "Year": dt_str[i][:4],
             "Side": side,
             "Entry": round(entry_px, 1),
             "SL": round(sl_px, 1),
@@ -241,8 +258,14 @@ def run_btc_5y(df, fvg_win, buf_pct, sl_min, sl_max, start_bal, qty):
 
 
 if run_btn:
-  df = generate_5y_btc_3m(int(years_opt), int(max_bars))
-  res, end_bal = run_btc_5y(
+  with st.spinner("Fetching real BTCUSDT 3m historical klines..."):
+    df = fetch_real_btc_3m(int(days_opt))
+
+  if df.empty:
+    st.error("Real BTCUSDT market data load thai shakyo nathi (network/API check karo).")
+    st.stop()
+
+  res, end_bal = run_real_btc_backtest(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -252,10 +275,11 @@ if run_btn:
       float(qty_btc),
   )
   st.caption(
-      f"Period: {years_opt} Years ({df['dt'].min().strftime('%Y-%m-%d')} to {df['dt'].max().strftime('%Y-%m-%d')}) | Bars: {len(df)}"
+      f"Real Binance BTCUSDT 3m | Range: {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | Bars: {len(df)}"
   )
+
   if res.empty:
-    st.warning("Aa test ma haju trades malya nathi. 0.5 Fib Zone Buffer (%) vadharine juo.")
+    st.warning("Real data ma aa parameters par koi closed trade malya nathi. 0.5 Fib Zone Buffer (%) ke Lookback adjust kari juo.")
     st.stop()
 
   wins = int((res["Pts"] > 0).sum())
@@ -265,17 +289,5 @@ if run_btn:
   c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
   c4.metric("Final Balance ($)", round(end_bal, 2))
 
-  yr_rows = []
-  for yr, grp in res.groupby("Year"):
-    w = int((grp["Pts"] > 0).sum())
-    yr_rows.append({
-        "Year": yr,
-        "Trades": len(grp),
-        "Win %": round(w / len(grp) * 100, 1),
-        "Net Pts": round(float(grp["Pts"].sum()), 1),
-    })
-  st.subheader("Year-wise Summary (BTC)")
-  st.dataframe(pd.DataFrame(yr_rows), hide_index=True, use_container_width=True)
-
-  st.subheader("Recent Trade Log")
-  st.dataframe(res.drop(columns=["Year"]).tail(50), hide_index=True, use_container_width=True)
+  st.subheader("Real BTC Trade Log")
+  st.dataframe(res.tail(50), hide_index=True, use_container_width=True)
