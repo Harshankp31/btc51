@@ -3,21 +3,22 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Backtest — 1:2 Target", layout="wide")
-st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (1:2 Target + Fees & Slippage)")
+st.set_page_config(page_title="BTC Backtest — 1:2.5 & Daily SL Cap", layout="wide")
+st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (1:2.5 Target + Daily SL Limit = 4)")
 
-TARGET_RR = 2.0
+TARGET_RR = 2.5
 
 years_opt = st.selectbox("Target History (Years)", [1, 2, 3, 5], index=3)
 chunk_days = st.slider("Fetch Chunk Size (Days)", 7, 30, 15, step=1)
 m15_fvg_win = st.slider("15m FVG / Swing Lookback", 6, 50, 25, step=1)
 zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.10, 3.00, 1.00, step=0.05)
 
-col_f1, col_f2, col_f3, col_f4 = st.columns(4)
+col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns(5)
 fee_pct_side = col_f1.number_input("Fee % (Per Side)", min_value=0.0, max_value=1.0, value=0.05, step=0.01, format="%.3f")
 slip_pts_side = col_f2.number_input("Slippage (pts / side)", min_value=0.0, max_value=200.0, value=5.0, step=1.0)
 min_sl = col_f3.number_input("Min SL (pts)", min_value=10.0, value=60.0, step=10.0)
 max_sl = col_f4.number_input("Max SL Cap (pts)", min_value=100.0, value=2000.0, step=50.0)
+daily_sl_limit = col_f5.number_input("Daily SL Limit", min_value=1, max_value=50, value=4, step=1)
 
 col_c1, col_c2, col_c3 = st.columns([1, 1, 1])
 cap_start = col_c1.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
@@ -244,12 +245,13 @@ def calc_streak_and_dd_days(logs_df: pd.DataFrame):
   return max_loss_streak, round(max_streak_days, 1), round(max_dd_days, 1)
 
 
-def run_backtest_1_to_2(
+def run_backtest_1_to_2_5(
     df: pd.DataFrame,
     fvg_win: int,
     buf_pct: float,
     sl_min: float,
     sl_max: float,
+    max_daily_sl: int,
     start_bal: float,
     qty: float,
     fee_pct: float,
@@ -265,6 +267,7 @@ def run_backtest_1_to_2(
   c = df["c"].tolist()
   dt_list = df["dt"].tolist()
   dt_str = df["dt"].dt.strftime("%Y-%m-%d %H:%M").tolist()
+  day_str_list = df["dt"].dt.strftime("%Y-%m-%d").tolist()
   m15_keys = df["dt"].dt.floor("15min").tolist()
 
   logs = []
@@ -284,12 +287,16 @@ def run_backtest_1_to_2(
   sl_px = 0.0
   tp_px = 0.0
 
+  cur_day = ""
+  daily_sl_hits = 0
+
   fee_rate = float(fee_pct) / 100.0
   slip_val = float(slip_pts)
   trade_qty = float(qty)
+  sl_cap_daily = int(max_daily_sl)
 
   def close_trade(idx_i, exit_lbl, exit_px_raw):
-    nonlocal bal, peak_bal, max_dd_usd, cum_pnl, peak_pnl, max_dd_pnl, total_fees_paid, in_pos
+    nonlocal bal, peak_bal, max_dd_usd, cum_pnl, peak_pnl, max_dd_pnl, total_fees_paid, in_pos, daily_sl_hits
     if side == "BUY":
       eff_exit = float(exit_px_raw) - slip_val
       raw_pts = eff_exit - exec_entry_px
@@ -317,6 +324,9 @@ def run_backtest_1_to_2(
     if dd_pnl > max_dd_pnl:
       max_dd_pnl = dd_pnl
 
+    if exit_lbl == "SL":
+      daily_sl_hits += 1
+
     in_pos = False
 
     logs.append({
@@ -326,8 +336,9 @@ def run_backtest_1_to_2(
         "Qty": round(trade_qty, 4),
         "Entry": round(exec_entry_px, 1),
         "SL": round(sl_px, 1),
-        "TP (1:2)": round(tp_px, 1),
+        "TP (1:2.5)": round(tp_px, 1),
         "Exit": exit_lbl,
+        "DaySLs": daily_sl_hits,
         "Pts": round(raw_pts, 1),
         "Fee ($)": round(trade_fee, 2),
         "Net PnL ($)": round(net_pnl, 2),
@@ -337,21 +348,29 @@ def run_backtest_1_to_2(
     })
 
   for i in range(8, len(df)):
+    d_key = day_str_list[i]
+    if d_key != cur_day:
+      cur_day = d_key
+      daily_sl_hits = 0
+
     if in_pos:
       if side == "BUY":
         if l[i] <= sl_px:
           close_trade(i, "SL", sl_px)
           continue
         if h[i] >= tp_px:
-          close_trade(i, "TP_1:2", tp_px)
+          close_trade(i, "TP_1:2.5", tp_px)
           continue
       else:
         if h[i] >= sl_px:
           close_trade(i, "SL", sl_px)
           continue
         if l[i] <= tp_px:
-          close_trade(i, "TP_1:2", tp_px)
+          close_trade(i, "TP_1:2.5", tp_px)
           continue
+      continue
+
+    if daily_sl_hits >= sl_cap_daily:
       continue
 
     pair = setup_map.get(m15_keys[i])
@@ -410,12 +429,13 @@ if run_btn:
       max_ls_days,
       max_dd_days,
       total_fees_paid,
-  ) = run_backtest_1_to_2(
+  ) = run_backtest_1_to_2_5(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
       float(min_sl),
       float(max_sl),
+      int(daily_sl_limit),
       float(cap_start),
       float(qty_btc),
       float(fee_pct_side),
@@ -446,5 +466,5 @@ if run_btn:
   st.subheader("Cumulative PnL Curve ($)")
   st.line_chart(res.set_index("Time")["Cum PnL ($)"])
 
-  st.subheader("1:2 Target Trade Log")
+  st.subheader("1:2.5 Target Trade Log")
   st.dataframe(res.drop(columns=["_dt"]).tail(60), hide_index=True, use_container_width=True)
