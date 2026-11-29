@@ -3,8 +3,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Backtest — Partial Booking", layout="wide")
-st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (Partial TP: 50% @ 1:1, 25% @ 1:2, 25% @ 1:2.5)")
+st.set_page_config(page_title="BTC Backtest — Cumulative PnL ($)", layout="wide")
+st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (Partial TP + Cumulative PnL)")
 
 RR_1 = 1.0
 RR_2 = 2.0
@@ -206,16 +206,16 @@ def calc_streak_and_dd_days(logs_df: pd.DataFrame):
   cur_streak_start = None
   max_streak_days = 0.0
 
-  peak_pts = 0.0
+  peak_pnl = 0.0
   peak_dt = None
   max_dd_days = 0.0
 
   for _, row in logs_df.iterrows():
     dt_val = row["_dt"]
-    pts_val = float(row["Pts"])
-    cum_pts = float(row["Cum Pts"])
+    pnl_val = float(row["PnL ($)"])
+    cum_pnl_val = float(row["Cum PnL ($)"])
 
-    if pts_val < 0:
+    if pnl_val < 0:
       if cur_loss_streak == 0:
         cur_streak_start = dt_val
       cur_loss_streak += 1
@@ -229,8 +229,8 @@ def calc_streak_and_dd_days(logs_df: pd.DataFrame):
       cur_loss_streak = 0
       cur_streak_start = None
 
-    if peak_dt is None or cum_pts >= peak_pts:
-      peak_pts = cum_pts
+    if peak_dt is None or cum_pnl_val >= peak_pnl:
+      peak_pnl = cum_pnl_val
       peak_dt = dt_val
     else:
       d_days = (dt_val - peak_dt).total_seconds() / 86400.0
@@ -266,9 +266,9 @@ def run_partial_backtest(
   peak_bal = float(start_bal)
   max_dd_usd = 0.0
 
-  cum_pts = 0.0
-  peak_pts = 0.0
-  max_dd_pts = 0.0
+  cum_pnl = 0.0
+  peak_pnl = 0.0
+  max_dd_pnl = 0.0
 
   in_pos = False
   side = ""
@@ -280,12 +280,12 @@ def run_partial_backtest(
   booked_2 = False
 
   def record_leg(idx_i, leg_lbl, pts_val, leg_qty):
-    nonlocal bal, peak_bal, max_dd_usd, cum_pts, peak_pts, max_dd_pts
+    nonlocal bal, peak_bal, max_dd_usd, cum_pnl, peak_pnl, max_dd_pnl
     if leg_qty <= 0:
       return
     pnl = pts_val * leg_qty
     bal += pnl
-    cum_pts += pts_val
+    cum_pnl += pnl
 
     if bal > peak_bal:
       peak_bal = bal
@@ -293,11 +293,11 @@ def run_partial_backtest(
     if dd_usd > max_dd_usd:
       max_dd_usd = dd_usd
 
-    if cum_pts > peak_pts:
-      peak_pts = cum_pts
-    dd_pts = peak_pts - cum_pts
-    if dd_pts > max_dd_pts:
-      max_dd_pts = dd_pts
+    if cum_pnl > peak_pnl:
+      peak_pnl = cum_pnl
+    dd_pnl = peak_pnl - cum_pnl
+    if dd_pnl > max_dd_pnl:
+      max_dd_pnl = dd_pnl
 
     logs.append({
         "_dt": dt_list[idx_i],
@@ -309,11 +309,10 @@ def run_partial_backtest(
         "SL": round(sl_px, 1),
         "Leg": leg_lbl,
         "Pts": round(pts_val, 1),
-        "Cum Pts": round(cum_pts, 1),
-        "DD Pts": round(dd_pts, 1),
         "PnL ($)": round(pnl, 2),
-        "Balance ($)": round(bal, 2),
+        "Cum PnL ($)": round(cum_pnl, 2),
         "DD ($)": round(dd_usd, 2),
+        "Balance ($)": round(bal, 2),
     })
 
   for i in range(8, len(df)):
@@ -450,7 +449,7 @@ def run_partial_backtest(
 
   out_df = pd.DataFrame(logs)
   max_ls, max_ls_days, max_dd_days = calc_streak_and_dd_days(out_df)
-  return out_df, bal, max_dd_pts, max_dd_usd, max_ls, max_ls_days, max_dd_days
+  return out_df, bal, max_dd_pnl, max_dd_usd, max_ls, max_ls_days, max_dd_days
 
 
 if run_btn:
@@ -461,7 +460,7 @@ if run_btn:
     st.error(f"Data load nathi thayo: {info_msg}")
     st.stop()
 
-  res, end_bal, max_dd_pts, max_dd_usd, max_ls, max_ls_days, max_dd_days = run_partial_backtest(
+  res, end_bal, max_dd_pnl, max_dd_usd, max_ls, max_ls_days, max_dd_days = run_partial_backtest(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -478,12 +477,12 @@ if run_btn:
     st.warning("Aa data ma koi closed trade leg malya nathi.")
     st.stop()
 
-  wins = int((res["Pts"] > 0).sum())
+  wins = int((res["PnL ($)"] > 0).sum())
   c1, c2, c3, c4, c5 = st.columns(5)
   c1.metric("Total Legs", len(res))
   c2.metric("Win Legs %", round(wins / len(res) * 100, 1))
-  c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
-  c4.metric("Max Drawdown (Pts)", round(max_dd_pts, 1))
+  c3.metric("Net PnL ($)", round(float(res["PnL ($)"].sum()), 2))
+  c4.metric("Final Balance ($)", round(end_bal, 2))
   c5.metric("Max DD Duration (Days)", max_dd_days)
 
   d1, d2, d3 = st.columns(3)
@@ -491,8 +490,8 @@ if run_btn:
   d2.metric("Max Loss Streak (Days)", max_ls_days)
   d3.metric("Max Drawdown ($)", round(max_dd_usd, 2))
 
-  st.subheader("Cumulative Points Curve")
-  st.line_chart(res.set_index("Time")["Cum Pts"])
+  st.subheader("Cumulative PnL Curve ($)")
+  st.line_chart(res.set_index("Time")["Cum PnL ($)"])
 
   st.subheader("Partial Booking Trade Log")
   st.dataframe(res.drop(columns=["_dt", "Year"]).tail(60), hide_index=True, use_container_width=True)
