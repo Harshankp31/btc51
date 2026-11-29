@@ -1,94 +1,178 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Bybit Real Data Backtest", layout="wide")
-st.title("BTCUSDT (Bybit Real Data) — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
+st.set_page_config(page_title="BTC Real Market Backtest", layout="wide")
+st.title("BTC Real Data — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
 
 EMA_LEN = 200
 RR_MULT = 2.5
 
-days_opt = st.selectbox("Real History Window (Days)", [3, 7, 14, 30], index=2)
+source_mode = st.selectbox(
+    "Real Data Source",
+    ["CryptoCompare (BTC/USD)", "Delta Exchange (BTCUSD)", "GitHub Raw CSV URL"],
+)
+raw_csv_url = st.text_input(
+    "GitHub Raw CSV URL (if selected above)",
+    value="",
+    placeholder="https://raw.githubusercontent.com/<user>/<repo>/main/btc_3m.csv",
+)
+limit_bars = st.slider("Candles Limit", 500, 2000, 1500, step=250)
 m15_fvg_win = st.slider("15m FVG / Swing Lookback", 6, 40, 20, step=2)
-zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.05, 2.00, 0.50, step=0.05)
-min_sl = st.number_input("Min SL (pts)", min_value=20.0, value=100.0, step=20.0)
+zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.05, 2.50, 0.75, step=0.05)
+min_sl = st.number_input("Min SL (pts)", min_value=20.0, value=80.0, step=20.0)
 max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=1500.0, step=50.0)
 cap_start = st.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
 qty_btc = st.number_input("Qty (BTC)", min_value=0.001, value=0.1, step=0.01)
-run_btn = st.button("Run Bybit BTC Test", type="primary")
+run_btn = st.button("Run Real BTC Backtest", type="primary")
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_bybit_btc_3m(n_days: int):
-  end_dt = datetime.now(timezone.utc)
-  start_dt = end_dt - timedelta(days=int(n_days))
-  start_ms = int(start_dt.timestamp() * 1000)
-  end_ms = int(end_dt.timestamp() * 1000)
-  step_ms = 3 * 60 * 1000
-
-  url = "https://api.bybit.com/v5/market/kline"
-  rows = []
-  cur_ms = start_ms
-
-  # Paginate up to 20 chunks (~20,000 3m bars)
-  for _ in range(20):
-    if cur_ms >= end_ms:
-      break
-    params = {
-        "category": "linear",
-        "symbol": "BTCUSDT",
-        "interval": "3",
-        "start": cur_ms,
-        "end": end_ms,
-        "limit": 1000,
-    }
-    try:
-      resp = requests.get(url, params=params, timeout=10)
-    except Exception:
-      break
-    if resp.status_code != 200:
-      break
-    payload = resp.json() if resp.text else {}
-    result = payload.get("result") if isinstance(payload, dict) else {}
-    candle_list = result.get("list") if isinstance(result, dict) else []
-    if not isinstance(candle_list, list) or not candle_list:
-      break
-
-    # Bybit returns reverse chronological order; sort ascending by startTime
-    candle_list_sorted = sorted(candle_list, key=lambda x: int(x[0]))
-    for item in candle_list_sorted:
-      if len(item) >= 5:
-        rows.append([item[0], item[1], item[2], item[3], item[4]])
-
-    last_ms = int(candle_list_sorted[-1][0])
-    next_ms = last_ms + step_ms
-    if next_ms <= cur_ms:
-      break
-    cur_ms = next_ms
-    if len(candle_list_sorted) < 1000:
-      break
-
-  if not rows:
+def normalize_ohlc(df: pd.DataFrame) -> pd.DataFrame:
+  if df is None or df.empty:
     return pd.DataFrame(columns=["dt", "o", "h", "l", "c"])
-
-  raw = pd.DataFrame(rows, columns=["t", "o", "h", "l", "c"])
-  raw["dt"] = (
-      pd.to_datetime(pd.to_numeric(raw["t"], errors="coerce"), unit="ms", utc=True)
-      .dt.tz_convert(None)
-  )
+  out = df.copy()
+  out["dt"] = pd.to_datetime(out["dt"], errors="coerce", utc=True).dt.tz_convert(None)
   for col in ["o", "h", "l", "c"]:
-    raw[col] = pd.to_numeric(raw[col], errors="coerce")
-  raw = raw.dropna(subset=["dt", "o", "h", "l", "c"]).sort_values("dt").drop_duplicates("dt")
-
+    out[col] = pd.to_numeric(out[col], errors="coerce")
+  out = out.dropna(subset=["dt", "o", "h", "l", "c"]).sort_values("dt").drop_duplicates("dt")
+  if out.empty:
+    return pd.DataFrame(columns=["dt", "o", "h", "l", "c"])
   m3 = (
-      raw.set_index("dt")
+      out.set_index("dt")
       .resample("3min")
       .agg({"o": "first", "h": "max", "l": "min", "c": "last"})
       .dropna()
       .reset_index()
   )
   return m3
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def fetch_cryptocompare_btc(n_limit: int):
+  # histominute with aggregate=3 gives 3-minute real BTC/USD bars
+  url = "https://min-api.cryptocompare.com/data/v2/histominute"
+  params = {
+      "fsym": "BTC",
+      "tsym": "USD",
+      "aggregate": 3,
+      "limit": min(int(n_limit), 2000),
+  }
+  try:
+    r = requests.get(url, params=params, timeout=10)
+    if r.status_code != 200:
+      return pd.DataFrame(), f"CryptoCompare HTTP {r.status_code}"
+    js = r.json()
+    arr = (((js or {}).get("Data") or {}).get("Data")) or []
+    if not arr:
+      return pd.DataFrame(), "CryptoCompare empty data"
+    rows = [
+        {
+            "dt": pd.to_datetime(int(x["time"]), unit="s", utc=True),
+            "o": x.get("open"),
+            "h": x.get("high"),
+            "l": x.get("low"),
+            "c": x.get("close"),
+        }
+        for x in arr
+    ]
+    df = normalize_ohlc(pd.DataFrame(rows))
+    if df.empty:
+      return pd.DataFrame(), "CryptoCompare OHLC parse failed"
+    return df, "CryptoCompare (BTC/USD 3m)"
+  except Exception as exc:
+    return pd.DataFrame(), f"CryptoCompare error: {exc}"
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def fetch_delta_btc(n_limit: int):
+  now_sec = int(datetime.now(timezone.utc).timestamp())
+  start_sec = now_sec - (int(n_limit) * 3 * 60)
+  endpoints = [
+      "https://api.india.delta.exchange/v2/history/candles",
+      "https://api.delta.exchange/v2/history/candles",
+  ]
+  for base_url in endpoints:
+    try:
+      r = requests.get(
+          base_url,
+          params={
+              "symbol": "BTCUSD",
+              "resolution": "3m",
+              "start": start_sec,
+              "end": now_sec,
+          },
+          timeout=10,
+      )
+      if r.status_code != 200:
+        continue
+      js = r.json()
+      arr = (js or {}).get("result") or []
+      if not arr:
+        continue
+      rows = [
+          {
+              "dt": pd.to_datetime(int(x["time"]), unit="s", utc=True),
+              "o": x.get("open"),
+              "h": x.get("high"),
+              "l": x.get("low"),
+              "c": x.get("close"),
+          }
+          for x in arr
+          if isinstance(x, dict) and "time" in x
+      ]
+      df = normalize_ohlc(pd.DataFrame(rows))
+      if not df.empty:
+        return df, f"Delta Exchange ({base_url.split('/')[2]} BTCUSD 3m)"
+    except Exception:
+      continue
+  return pd.DataFrame(), "Delta Exchange candles unavailable"
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def fetch_github_csv(url_str: str):
+  u = (url_str or "").strip()
+  if not u:
+    return pd.DataFrame(), "GitHub Raw CSV URL empty che."
+  try:
+    r = requests.get(u, timeout=12)
+    if r.status_code != 200:
+      return pd.DataFrame(), f"CSV download failed (HTTP {r.status_code})"
+    from io import StringIO
+    raw_df = pd.read_csv(StringIO(r.text))
+    cols_low = {c.lower().strip(): c for c in raw_df.columns}
+    t_col = next(
+        (cols_low[c] for c in ["time", "datetime", "date", "timestamp", "dt"] if c in cols_low),
+        None,
+    )
+    o_col = next((cols_low[c] for c in ["open", "o"] if c in cols_low), None)
+    h_col = next((cols_low[c] for c in ["high", "h"] if c in cols_low), None)
+    l_col = next((cols_low[c] for c in ["low", "l"] if c in cols_low), None)
+    c_col = next((cols_low[c] for c in ["close", "c"] if c in cols_low), None)
+    if not all([t_col, o_col, h_col, l_col, c_col]):
+      return pd.DataFrame(), "CSV ma time, open, high, low, close columns nathi."
+
+    ts_num = pd.to_numeric(raw_df[t_col], errors="coerce")
+    if ts_num.notna().mean() > 0.8:
+      unit = "ms" if float(ts_num.dropna().median()) > 1e11 else "s"
+      dt_s = pd.to_datetime(ts_num, unit=unit, utc=True)
+    else:
+      dt_s = pd.to_datetime(raw_df[t_col], errors="coerce", utc=True)
+
+    df = normalize_ohlc(
+        pd.DataFrame({
+            "dt": dt_s,
+            "o": raw_df[o_col],
+            "h": raw_df[h_col],
+            "l": raw_df[l_col],
+            "c": raw_df[c_col],
+        })
+    )
+    if df.empty:
+      return pd.DataFrame(), "CSV data parse thai shakyo nathi."
+    return df, "GitHub Raw CSV"
+  except Exception as exc:
+    return pd.DataFrame(), f"CSV error: {exc}"
 
 
 def build_m15_setup_map(df: pd.DataFrame, fvg_win: int):
@@ -176,7 +260,7 @@ def check_sell_3m(i, o, h, l, c, fib_05, sw_h, buf_pct):
   return None
 
 
-def run_bybit_btc(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, sl_max: float, start_bal: float, qty: float):
+def run_real_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, sl_max: float, start_bal: float, qty: float):
   if df is None or len(df) < max(fvg_win * 5, 30):
     return pd.DataFrame(), float(start_bal)
 
@@ -271,14 +355,19 @@ def run_bybit_btc(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float,
 
 
 if run_btn:
-  with st.spinner("Fetching real BTCUSDT 3m data from Bybit..."):
-    df = fetch_bybit_btc_3m(int(days_opt))
+  with st.spinner("Loading real BTC market data..."):
+    if source_mode == "CryptoCompare (BTC/USD)":
+      df, info_msg = fetch_cryptocompare_btc(int(limit_bars))
+    elif source_mode == "Delta Exchange (BTCUSD)":
+      df, info_msg = fetch_delta_btc(int(limit_bars))
+    else:
+      df, info_msg = fetch_github_csv(raw_csv_url)
 
   if df.empty:
-    st.error("Bybit par thi pan real data load thai shakyo nathi (cloud network block hoi shake che).")
+    st.error(f"Real data load nathi thayo ({info_msg}). Bijo source try karo ke GitHub Raw CSV URL aapo.")
     st.stop()
 
-  res, end_bal = run_bybit_btc(
+  res, end_bal = run_real_backtest(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -288,11 +377,11 @@ if run_btn:
       float(qty_btc),
   )
   st.caption(
-      f"Source: Bybit Linear BTCUSDT 3m | Range: {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | Bars: {len(df)}"
+      f"Real Source: {info_msg} | Bars: {len(df)} | {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')}"
   )
 
   if res.empty:
-    st.warning("Bybit data ma aa parameters par koi closed trade malya nathi. 0.5 Fib Zone Buffer (%) ke Lookback badli juo.")
+    st.warning("Real data ma aa parameters par koi closed trade malya nathi. 0.5 Fib Zone Buffer (%) ke Lookback adjust kari juo.")
     st.stop()
 
   wins = int((res["Pts"] > 0).sum())
@@ -302,5 +391,5 @@ if run_btn:
   c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
   c4.metric("Final Balance ($)", round(end_bal, 2))
 
-  st.subheader("Bybit BTC Trade Log")
+  st.subheader("Real BTC Trade Log")
   st.dataframe(res.tail(50), hide_index=True, use_container_width=True)
