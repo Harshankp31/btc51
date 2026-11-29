@@ -3,8 +3,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Backtest — Cumulative PnL ($)", layout="wide")
-st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (Partial TP + Cumulative PnL)")
+st.set_page_config(page_title="BTC Backtest — Fees, Slippage & Session", layout="wide")
+st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (Partial TP + Fees/Slippage/Session)")
 
 RR_1 = 1.0
 RR_2 = 2.0
@@ -14,11 +14,32 @@ years_opt = st.selectbox("Target History (Years)", [1, 2, 3, 5], index=3)
 chunk_days = st.slider("Fetch Chunk Size (Days)", 7, 30, 15, step=1)
 m15_fvg_win = st.slider("15m FVG / Swing Lookback", 6, 50, 25, step=1)
 zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.10, 3.00, 1.00, step=0.05)
-min_sl = st.number_input("Min SL (pts)", min_value=10.0, value=60.0, step=10.0)
-max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=2000.0, step=50.0)
-cap_start = st.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
-qty_btc = st.number_input("Total Qty (BTC)", min_value=0.004, value=0.1, step=0.01)
-run_btn = st.button("Fetch & Run Partial Backtest", type="primary")
+
+col_s1, col_s2, col_s3 = st.columns(3)
+use_session = col_s1.checkbox("Enable UTC Session Filter", value=False)
+start_hr_utc = col_s2.number_input("Start Hour (UTC)", min_value=0, max_value=23, value=12, step=1)
+end_hr_utc = col_s3.number_input("End Hour (UTC)", min_value=0, max_value=23, value=21, step=1)
+
+col_f1, col_f2, col_f3, col_f4 = st.columns(4)
+fee_pct_side = col_f1.number_input("Fee % (Per Side)", min_value=0.0, max_value=1.0, value=0.05, step=0.01, format="%.3f")
+slip_pts_side = col_f2.number_input("Slippage (pts / side)", min_value=0.0, max_value=200.0, value=5.0, step=1.0)
+min_sl = col_f3.number_input("Min SL (pts)", min_value=10.0, value=60.0, step=10.0)
+max_sl = col_f4.number_input("Max SL Cap (pts)", min_value=100.0, value=2000.0, step=50.0)
+
+col_c1, col_c2, col_c3 = st.columns([1, 1, 1])
+cap_start = col_c1.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
+qty_btc = col_c2.number_input("Total Qty (BTC)", min_value=0.004, value=0.1, step=0.01)
+run_btn = col_c3.button("Fetch & Run Backtest", type="primary")
+
+
+def is_in_session(hour_val: int, enabled: bool, s_hr: int, e_hr: int) -> bool:
+  if not enabled:
+    return True
+  if s_hr == e_hr:
+    return True
+  if s_hr < e_hr:
+    return s_hr <= hour_val < e_hr
+  return (hour_val >= s_hr) or (hour_val < e_hr)
 
 
 def normalize_3m(rows):
@@ -212,7 +233,7 @@ def calc_streak_and_dd_days(logs_df: pd.DataFrame):
 
   for _, row in logs_df.iterrows():
     dt_val = row["_dt"]
-    pnl_val = float(row["PnL ($)"])
+    pnl_val = float(row["Net PnL ($)"])
     cum_pnl_val = float(row["Cum PnL ($)"])
 
     if pnl_val < 0:
@@ -248,9 +269,14 @@ def run_partial_backtest(
     sl_max: float,
     start_bal: float,
     qty: float,
+    fee_pct: float,
+    slip_pts: float,
+    sess_enabled: bool,
+    sess_start: int,
+    sess_end: int,
 ):
   if df is None or len(df) < max(fvg_win * 5, 30):
-    return pd.DataFrame(), float(start_bal), 0.0, 0.0, 0, 0.0, 0.0
+    return pd.DataFrame(), float(start_bal), 0.0, 0.0, 0, 0.0, 0.0, 0.0
 
   setup_map = build_m15_setup_map(df, fvg_win)
   o = df["o"].tolist()
@@ -259,6 +285,7 @@ def run_partial_backtest(
   c = df["c"].tolist()
   dt_list = df["dt"].tolist()
   dt_str = df["dt"].dt.strftime("%Y-%m-%d %H:%M").tolist()
+  hr_list = df["dt"].dt.hour.tolist()
   m15_keys = df["dt"].dt.floor("15min").tolist()
 
   logs = []
@@ -269,23 +296,39 @@ def run_partial_backtest(
   cum_pnl = 0.0
   peak_pnl = 0.0
   max_dd_pnl = 0.0
+  total_fees_paid = 0.0
 
   in_pos = False
   side = ""
   entry_px = 0.0
+  exec_entry_px = 0.0
   sl_px = 0.0
   sl_dist = 0.0
   rem_qty = 0.0
   booked_1 = False
   booked_2 = False
 
-  def record_leg(idx_i, leg_lbl, pts_val, leg_qty):
-    nonlocal bal, peak_bal, max_dd_usd, cum_pnl, peak_pnl, max_dd_pnl
+  fee_rate = float(fee_pct) / 100.0
+  slip_val = float(slip_pts)
+
+  def record_leg(idx_i, leg_lbl, exit_px_raw, leg_qty):
+    nonlocal bal, peak_bal, max_dd_usd, cum_pnl, peak_pnl, max_dd_pnl, total_fees_paid
     if leg_qty <= 0:
       return
-    pnl = pts_val * leg_qty
-    bal += pnl
-    cum_pnl += pnl
+    if side == "BUY":
+      eff_exit = float(exit_px_raw) - slip_val
+      raw_pts = eff_exit - exec_entry_px
+    else:
+      eff_exit = float(exit_px_raw) + slip_val
+      raw_pts = exec_entry_px - eff_exit
+
+    gross_pnl = raw_pts * leg_qty
+    leg_fee = ((exec_entry_px * leg_qty) + (eff_exit * leg_qty)) * fee_rate
+    net_leg_pnl = gross_pnl - leg_fee
+
+    total_fees_paid += leg_fee
+    bal += net_leg_pnl
+    cum_pnl += net_leg_pnl
 
     if bal > peak_bal:
       peak_bal = bal
@@ -302,14 +345,15 @@ def run_partial_backtest(
     logs.append({
         "_dt": dt_list[idx_i],
         "Time": dt_str[idx_i],
-        "Year": dt_str[idx_i][:4],
+        "UTC_Hr": hr_list[idx_i],
         "Side": side,
         "Qty": round(leg_qty, 4),
-        "Entry": round(entry_px, 1),
+        "Entry": round(exec_entry_px, 1),
         "SL": round(sl_px, 1),
         "Leg": leg_lbl,
-        "Pts": round(pts_val, 1),
-        "PnL ($)": round(pnl, 2),
+        "Pts": round(raw_pts, 1),
+        "Fee ($)": round(leg_fee, 2),
+        "Net PnL ($)": round(net_leg_pnl, 2),
         "Cum PnL ($)": round(cum_pnl, 2),
         "DD ($)": round(dd_usd, 2),
         "Balance ($)": round(bal, 2),
@@ -323,7 +367,7 @@ def run_partial_backtest(
         tp3_px = entry_px + sl_dist * RR_3
 
         if l[i] <= sl_px and rem_qty > 0:
-          record_leg(i, "SL", -sl_dist, rem_qty)
+          record_leg(i, "SL", sl_px, rem_qty)
           rem_qty = 0.0
           in_pos = False
           continue
@@ -331,16 +375,16 @@ def run_partial_backtest(
         if h[i] >= tp3_px and rem_qty > 0:
           if not booked_1:
             q1 = min(qty * 0.50, rem_qty)
-            record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+            record_leg(i, "TP_1R_50%", tp1_px, q1)
             rem_qty -= q1
             booked_1 = True
           if not booked_2:
             q2 = min(qty * 0.25, rem_qty)
-            record_leg(i, "TP_2R_25%", sl_dist * RR_2, q2)
+            record_leg(i, "TP_2R_25%", tp2_px, q2)
             rem_qty -= q2
             booked_2 = True
           if rem_qty > 0:
-            record_leg(i, "TP_2.5R_25%", sl_dist * RR_3, rem_qty)
+            record_leg(i, "TP_2.5R_25%", tp3_px, rem_qty)
             rem_qty = 0.0
           in_pos = False
           continue
@@ -348,17 +392,17 @@ def run_partial_backtest(
         if (not booked_2) and h[i] >= tp2_px and rem_qty > 0:
           if not booked_1:
             q1 = min(qty * 0.50, rem_qty)
-            record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+            record_leg(i, "TP_1R_50%", tp1_px, q1)
             rem_qty -= q1
             booked_1 = True
           q2 = min(qty * 0.25, rem_qty)
-          record_leg(i, "TP_2R_25%", sl_dist * RR_2, q2)
+          record_leg(i, "TP_2R_25%", tp2_px, q2)
           rem_qty -= q2
           booked_2 = True
 
         if (not booked_1) and h[i] >= tp1_px and rem_qty > 0:
           q1 = min(qty * 0.50, rem_qty)
-          record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+          record_leg(i, "TP_1R_50%", tp1_px, q1)
           rem_qty -= q1
           booked_1 = True
 
@@ -368,7 +412,7 @@ def run_partial_backtest(
         tp3_px = entry_px - sl_dist * RR_3
 
         if h[i] >= sl_px and rem_qty > 0:
-          record_leg(i, "SL", -sl_dist, rem_qty)
+          record_leg(i, "SL", sl_px, rem_qty)
           rem_qty = 0.0
           in_pos = False
           continue
@@ -376,16 +420,16 @@ def run_partial_backtest(
         if l[i] <= tp3_px and rem_qty > 0:
           if not booked_1:
             q1 = min(qty * 0.50, rem_qty)
-            record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+            record_leg(i, "TP_1R_50%", tp1_px, q1)
             rem_qty -= q1
             booked_1 = True
           if not booked_2:
             q2 = min(qty * 0.25, rem_qty)
-            record_leg(i, "TP_2R_25%", sl_dist * RR_2, q2)
+            record_leg(i, "TP_2R_25%", tp2_px, q2)
             rem_qty -= q2
             booked_2 = True
           if rem_qty > 0:
-            record_leg(i, "TP_2.5R_25%", sl_dist * RR_3, rem_qty)
+            record_leg(i, "TP_2.5R_25%", tp3_px, rem_qty)
             rem_qty = 0.0
           in_pos = False
           continue
@@ -393,20 +437,23 @@ def run_partial_backtest(
         if (not booked_2) and l[i] <= tp2_px and rem_qty > 0:
           if not booked_1:
             q1 = min(qty * 0.50, rem_qty)
-            record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+            record_leg(i, "TP_1R_50%", tp1_px, q1)
             rem_qty -= q1
             booked_1 = True
           q2 = min(qty * 0.25, rem_qty)
-          record_leg(i, "TP_2R_25%", sl_dist * RR_2, q2)
+          record_leg(i, "TP_2R_25%", tp2_px, q2)
           rem_qty -= q2
           booked_2 = True
 
         if (not booked_1) and l[i] <= tp1_px and rem_qty > 0:
           q1 = min(qty * 0.50, rem_qty)
-          record_leg(i, "TP_1R_50%", sl_dist * RR_1, q1)
+          record_leg(i, "TP_1R_50%", tp1_px, q1)
           rem_qty -= q1
           booked_1 = True
 
+      continue
+
+    if not is_in_session(int(hr_list[i]), sess_enabled, int(sess_start), int(sess_end)):
       continue
 
     pair = setup_map.get(m15_keys[i])
@@ -425,6 +472,7 @@ def run_partial_backtest(
           d_use = min(sl_max, raw_d)
           in_pos, side, opened = True, "BUY", True
           entry_px = ep
+          exec_entry_px = ep + slip_val
           sl_px = ep - d_use
           sl_dist = d_use
           rem_qty = float(qty)
@@ -441,6 +489,7 @@ def run_partial_backtest(
           d_use = min(sl_max, raw_d)
           in_pos, side = True, "SELL"
           entry_px = ep
+          exec_entry_px = ep - slip_val
           sl_px = ep + d_use
           sl_dist = d_use
           rem_qty = float(qty)
@@ -449,7 +498,7 @@ def run_partial_backtest(
 
   out_df = pd.DataFrame(logs)
   max_ls, max_ls_days, max_dd_days = calc_streak_and_dd_days(out_df)
-  return out_df, bal, max_dd_pnl, max_dd_usd, max_ls, max_ls_days, max_dd_days
+  return out_df, bal, max_dd_pnl, max_dd_usd, max_ls, max_ls_days, max_dd_days, total_fees_paid
 
 
 if run_btn:
@@ -460,7 +509,16 @@ if run_btn:
     st.error(f"Data load nathi thayo: {info_msg}")
     st.stop()
 
-  res, end_bal, max_dd_pnl, max_dd_usd, max_ls, max_ls_days, max_dd_days = run_partial_backtest(
+  (
+      res,
+      end_bal,
+      max_dd_pnl,
+      max_dd_usd,
+      max_ls,
+      max_ls_days,
+      max_dd_days,
+      total_fees_paid,
+  ) = run_partial_backtest(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -468,6 +526,11 @@ if run_btn:
       float(max_sl),
       float(cap_start),
       float(qty_btc),
+      float(fee_pct_side),
+      float(slip_pts_side),
+      bool(use_session),
+      int(start_hr_utc),
+      int(end_hr_utc),
   )
   st.caption(
       f"{info_msg} | From {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | 3m Bars: {len(df)}"
@@ -477,21 +540,22 @@ if run_btn:
     st.warning("Aa data ma koi closed trade leg malya nathi.")
     st.stop()
 
-  wins = int((res["PnL ($)"] > 0).sum())
+  wins = int((res["Net PnL ($)"] > 0).sum())
   c1, c2, c3, c4, c5 = st.columns(5)
   c1.metric("Total Legs", len(res))
   c2.metric("Win Legs %", round(wins / len(res) * 100, 1))
-  c3.metric("Net PnL ($)", round(float(res["PnL ($)"].sum()), 2))
+  c3.metric("Net PnL ($)", round(float(res["Net PnL ($)"].sum()), 2))
   c4.metric("Final Balance ($)", round(end_bal, 2))
-  c5.metric("Max DD Duration (Days)", max_dd_days)
+  c5.metric("Max Drawdown ($)", round(max_dd_usd, 2))
 
-  d1, d2, d3 = st.columns(3)
+  d1, d2, d3, d4 = st.columns(4)
   d1.metric("Max Loss Streak (Legs)", max_ls)
   d2.metric("Max Loss Streak (Days)", max_ls_days)
-  d3.metric("Max Drawdown ($)", round(max_dd_usd, 2))
+  d3.metric("Max DD Duration (Days)", max_dd_days)
+  d4.metric("Total Fees ($)", round(total_fees_paid, 2))
 
   st.subheader("Cumulative PnL Curve ($)")
   st.line_chart(res.set_index("Time")["Cum PnL ($)"])
 
   st.subheader("Partial Booking Trade Log")
-  st.dataframe(res.drop(columns=["_dt", "Year"]).tail(60), hide_index=True, use_container_width=True)
+  st.dataframe(res.drop(columns=["_dt"]).tail(60), hide_index=True, use_container_width=True)
