@@ -3,67 +3,80 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Real Data — 15m FVG+Fib -> 3m Pattern", layout="wide")
-st.title("BTCUSDT Real Data — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
+st.set_page_config(page_title="BTC Bybit Real Data Backtest", layout="wide")
+st.title("BTCUSDT (Bybit Real Data) — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
 
 EMA_LEN = 200
 RR_MULT = 2.5
 
-days_opt = st.selectbox("Real History Window (Days)", [7, 14, 30, 60, 90], index=2)
+days_opt = st.selectbox("Real History Window (Days)", [3, 7, 14, 30], index=2)
 m15_fvg_win = st.slider("15m FVG / Swing Lookback", 6, 40, 20, step=2)
 zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.05, 2.00, 0.50, step=0.05)
 min_sl = st.number_input("Min SL (pts)", min_value=20.0, value=100.0, step=20.0)
 max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=1500.0, step=50.0)
 cap_start = st.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
 qty_btc = st.number_input("Qty (BTC)", min_value=0.001, value=0.1, step=0.01)
-run_btn = st.button("Run Real BTC Test", type="primary")
+run_btn = st.button("Run Bybit BTC Test", type="primary")
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_real_btc_3m(n_days: int):
+def fetch_bybit_btc_3m(n_days: int):
   end_dt = datetime.now(timezone.utc)
   start_dt = end_dt - timedelta(days=int(n_days))
   start_ms = int(start_dt.timestamp() * 1000)
   end_ms = int(end_dt.timestamp() * 1000)
-
-  url = "https://api.binance.com/api/v3/klines"
-  all_rows = []
-  cur_ms = start_ms
   step_ms = 3 * 60 * 1000
 
-  # Paginate up to 25 batches (~25,000 3m bars = ~52 days)
-  for _ in range(25):
+  url = "https://api.bybit.com/v5/market/kline"
+  rows = []
+  cur_ms = start_ms
+
+  # Paginate up to 20 chunks (~20,000 3m bars)
+  for _ in range(20):
     if cur_ms >= end_ms:
       break
     params = {
+        "category": "linear",
         "symbol": "BTCUSDT",
-        "interval": "3m",
-        "startTime": cur_ms,
-        "endTime": end_ms,
+        "interval": "3",
+        "start": cur_ms,
+        "end": end_ms,
         "limit": 1000,
     }
-    resp = requests.get(url, params=params, timeout=10)
+    try:
+      resp = requests.get(url, params=params, timeout=10)
+    except Exception:
+      break
     if resp.status_code != 200:
       break
-    batch = resp.json()
-    if not isinstance(batch, list) or not batch:
+    payload = resp.json() if resp.text else {}
+    result = payload.get("result") if isinstance(payload, dict) else {}
+    candle_list = result.get("list") if isinstance(result, dict) else []
+    if not isinstance(candle_list, list) or not candle_list:
       break
-    for x in batch:
-      if len(x) >= 5:
-        all_rows.append([x[0], x[1], x[2], x[3], x[4]])
-    last_open_ms = int(batch[-1][0])
-    next_ms = last_open_ms + step_ms
+
+    # Bybit returns reverse chronological order; sort ascending by startTime
+    candle_list_sorted = sorted(candle_list, key=lambda x: int(x[0]))
+    for item in candle_list_sorted:
+      if len(item) >= 5:
+        rows.append([item[0], item[1], item[2], item[3], item[4]])
+
+    last_ms = int(candle_list_sorted[-1][0])
+    next_ms = last_ms + step_ms
     if next_ms <= cur_ms:
       break
     cur_ms = next_ms
-    if len(batch) < 1000:
+    if len(candle_list_sorted) < 1000:
       break
 
-  if not all_rows:
+  if not rows:
     return pd.DataFrame(columns=["dt", "o", "h", "l", "c"])
 
-  raw = pd.DataFrame(all_rows, columns=["t", "o", "h", "l", "c"])
-  raw["dt"] = pd.to_datetime(pd.to_numeric(raw["t"], errors="coerce"), unit="ms", utc=True).dt.tz_convert(None)
+  raw = pd.DataFrame(rows, columns=["t", "o", "h", "l", "c"])
+  raw["dt"] = (
+      pd.to_datetime(pd.to_numeric(raw["t"], errors="coerce"), unit="ms", utc=True)
+      .dt.tz_convert(None)
+  )
   for col in ["o", "h", "l", "c"]:
     raw[col] = pd.to_numeric(raw[col], errors="coerce")
   raw = raw.dropna(subset=["dt", "o", "h", "l", "c"]).sort_values("dt").drop_duplicates("dt")
@@ -163,7 +176,7 @@ def check_sell_3m(i, o, h, l, c, fib_05, sw_h, buf_pct):
   return None
 
 
-def run_real_btc_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, sl_max: float, start_bal: float, qty: float):
+def run_bybit_btc(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, sl_max: float, start_bal: float, qty: float):
   if df is None or len(df) < max(fvg_win * 5, 30):
     return pd.DataFrame(), float(start_bal)
 
@@ -258,14 +271,14 @@ def run_real_btc_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min
 
 
 if run_btn:
-  with st.spinner("Fetching real BTCUSDT 3m historical klines..."):
-    df = fetch_real_btc_3m(int(days_opt))
+  with st.spinner("Fetching real BTCUSDT 3m data from Bybit..."):
+    df = fetch_bybit_btc_3m(int(days_opt))
 
   if df.empty:
-    st.error("Real BTCUSDT market data load thai shakyo nathi (network/API check karo).")
+    st.error("Bybit par thi pan real data load thai shakyo nathi (cloud network block hoi shake che).")
     st.stop()
 
-  res, end_bal = run_real_btc_backtest(
+  res, end_bal = run_bybit_btc(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -275,11 +288,11 @@ if run_btn:
       float(qty_btc),
   )
   st.caption(
-      f"Real Binance BTCUSDT 3m | Range: {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | Bars: {len(df)}"
+      f"Source: Bybit Linear BTCUSDT 3m | Range: {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | Bars: {len(df)}"
   )
 
   if res.empty:
-    st.warning("Real data ma aa parameters par koi closed trade malya nathi. 0.5 Fib Zone Buffer (%) ke Lookback adjust kari juo.")
+    st.warning("Bybit data ma aa parameters par koi closed trade malya nathi. 0.5 Fib Zone Buffer (%) ke Lookback badli juo.")
     st.stop()
 
   wins = int((res["Pts"] > 0).sum())
@@ -289,5 +302,5 @@ if run_btn:
   c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
   c4.metric("Final Balance ($)", round(end_bal, 2))
 
-  st.subheader("Real BTC Trade Log")
+  st.subheader("Bybit BTC Trade Log")
   st.dataframe(res.tail(50), hide_index=True, use_container_width=True)
