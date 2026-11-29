@@ -3,8 +3,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Backtest — Fees, Slippage & Session", layout="wide")
-st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (Partial TP + Fees/Slippage/Session)")
+st.set_page_config(page_title="BTC Backtest — Fees & Slippage (24/7)", layout="wide")
+st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (Partial TP + Fees & Slippage, 24/7)")
 
 RR_1 = 1.0
 RR_2 = 2.0
@@ -14,11 +14,6 @@ years_opt = st.selectbox("Target History (Years)", [1, 2, 3, 5], index=3)
 chunk_days = st.slider("Fetch Chunk Size (Days)", 7, 30, 15, step=1)
 m15_fvg_win = st.slider("15m FVG / Swing Lookback", 6, 50, 25, step=1)
 zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.10, 3.00, 1.00, step=0.05)
-
-col_s1, col_s2, col_s3 = st.columns(3)
-use_session = col_s1.checkbox("Enable UTC Session Filter", value=False)
-start_hr_utc = col_s2.number_input("Start Hour (UTC)", min_value=0, max_value=23, value=12, step=1)
-end_hr_utc = col_s3.number_input("End Hour (UTC)", min_value=0, max_value=23, value=21, step=1)
 
 col_f1, col_f2, col_f3, col_f4 = st.columns(4)
 fee_pct_side = col_f1.number_input("Fee % (Per Side)", min_value=0.0, max_value=1.0, value=0.05, step=0.01, format="%.3f")
@@ -30,16 +25,6 @@ col_c1, col_c2, col_c3 = st.columns([1, 1, 1])
 cap_start = col_c1.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
 qty_btc = col_c2.number_input("Total Qty (BTC)", min_value=0.004, value=0.1, step=0.01)
 run_btn = col_c3.button("Fetch & Run Backtest", type="primary")
-
-
-def is_in_session(hour_val: int, enabled: bool, s_hr: int, e_hr: int) -> bool:
-  if not enabled:
-    return True
-  if s_hr == e_hr:
-    return True
-  if s_hr < e_hr:
-    return s_hr <= hour_val < e_hr
-  return (hour_val >= s_hr) or (hour_val < e_hr)
 
 
 def normalize_3m(rows):
@@ -271,9 +256,6 @@ def run_partial_backtest(
     qty: float,
     fee_pct: float,
     slip_pts: float,
-    sess_enabled: bool,
-    sess_start: int,
-    sess_end: int,
 ):
   if df is None or len(df) < max(fvg_win * 5, 30):
     return pd.DataFrame(), float(start_bal), 0.0, 0.0, 0, 0.0, 0.0, 0.0
@@ -285,7 +267,6 @@ def run_partial_backtest(
   c = df["c"].tolist()
   dt_list = df["dt"].tolist()
   dt_str = df["dt"].dt.strftime("%Y-%m-%d %H:%M").tolist()
-  hr_list = df["dt"].dt.hour.tolist()
   m15_keys = df["dt"].dt.floor("15min").tolist()
 
   logs = []
@@ -345,7 +326,6 @@ def run_partial_backtest(
     logs.append({
         "_dt": dt_list[idx_i],
         "Time": dt_str[idx_i],
-        "UTC_Hr": hr_list[idx_i],
         "Side": side,
         "Qty": round(leg_qty, 4),
         "Entry": round(exec_entry_px, 1),
@@ -453,9 +433,6 @@ def run_partial_backtest(
 
       continue
 
-    if not is_in_session(int(hr_list[i]), sess_enabled, int(sess_start), int(sess_end)):
-      continue
-
     pair = setup_map.get(m15_keys[i])
     if pair is None:
       continue
@@ -528,9 +505,6 @@ if run_btn:
       float(qty_btc),
       float(fee_pct_side),
       float(slip_pts_side),
-      bool(use_session),
-      int(start_hr_utc),
-      int(end_hr_utc),
   )
   st.caption(
       f"{info_msg} | From {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | 3m Bars: {len(df)}"
