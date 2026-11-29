@@ -3,8 +3,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC 5Y Delta Backtest", layout="wide")
-st.title("BTCUSDT (Delta 5Y Attempt) — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
+st.set_page_config(page_title="BTC 5Y Delta Backtest + Max DD", layout="wide")
+st.title("BTCUSDT — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
 
 EMA_LEN = 200
 RR_MULT = 2.5
@@ -17,7 +17,7 @@ min_sl = st.number_input("Min SL (pts)", min_value=10.0, value=60.0, step=10.0)
 max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=2000.0, step=50.0)
 cap_start = st.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
 qty_btc = st.number_input("Qty (BTC)", min_value=0.001, value=0.1, step=0.01)
-run_btn = st.button("Fetch & Run 5Y Backtest", type="primary")
+run_btn = st.button("Fetch & Run Backtest", type="primary")
 
 
 def normalize_3m(rows):
@@ -204,7 +204,7 @@ def check_sell_3m(i, o, h, l, c, fib_05, sw_h, buf_pct):
 
 def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, sl_max: float, start_bal: float, qty: float):
   if df is None or len(df) < max(fvg_win * 5, 30):
-    return pd.DataFrame(), float(start_bal)
+    return pd.DataFrame(), float(start_bal), 0.0, 0.0
 
   setup_map = build_m15_setup_map(df, fvg_win)
   o = df["o"].tolist()
@@ -216,6 +216,13 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
 
   logs = []
   bal = float(start_bal)
+  peak_bal = float(start_bal)
+  max_dd_usd = 0.0
+
+  cum_pts = 0.0
+  peak_pts = 0.0
+  max_dd_pts = 0.0
+
   in_pos = False
   side = ""
   entry_px = 0.0
@@ -223,43 +230,49 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
   tp_px = 0.0
   sl_dist = 0.0
 
+  def record_close(idx_i, res_lbl, pts_val):
+    nonlocal bal, peak_bal, max_dd_usd, cum_pts, peak_pts, max_dd_pts
+    pnl = pts_val * qty
+    bal += pnl
+    cum_pts += pts_val
+
+    if bal > peak_bal:
+      peak_bal = bal
+    dd_usd = peak_bal - bal
+    if dd_usd > max_dd_usd:
+      max_dd_usd = dd_usd
+
+    if cum_pts > peak_pts:
+      peak_pts = cum_pts
+    dd_pts = peak_pts - cum_pts
+    if dd_pts > max_dd_pts:
+      max_dd_pts = dd_pts
+
+    logs.append({
+        "Time": dt_str[idx_i],
+        "Year": dt_str[idx_i][:4],
+        "Side": side,
+        "Entry": round(entry_px, 1),
+        "SL": round(sl_px, 1),
+        "TP": round(tp_px, 1),
+        "Result": res_lbl,
+        "Pts": round(pts_val, 1),
+        "Cum Pts": round(cum_pts, 1),
+        "DD Pts": round(dd_pts, 1),
+        "PnL ($)": round(pnl, 2),
+        "Balance ($)": round(bal, 2),
+        "DD ($)": round(dd_usd, 2),
+    })
+
   for i in range(8, len(df)):
     if in_pos:
       hit_sl = (l[i] <= sl_px) if side == "BUY" else (h[i] >= sl_px)
       hit_tp = (h[i] >= tp_px) if side == "BUY" else (l[i] <= tp_px)
       if hit_sl:
-        pts = -sl_dist
-        pnl = pts * qty
-        bal += pnl
-        logs.append({
-            "Time": dt_str[i],
-            "Year": dt_str[i][:4],
-            "Side": side,
-            "Entry": round(entry_px, 1),
-            "SL": round(sl_px, 1),
-            "TP": round(tp_px, 1),
-            "Result": "SL",
-            "Pts": round(pts, 1),
-            "PnL ($)": round(pnl, 2),
-            "Balance ($)": round(bal, 2),
-        })
+        record_close(i, "SL", -sl_dist)
         in_pos = False
       elif hit_tp:
-        pts = sl_dist * RR_MULT
-        pnl = pts * qty
-        bal += pnl
-        logs.append({
-            "Time": dt_str[i],
-            "Year": dt_str[i][:4],
-            "Side": side,
-            "Entry": round(entry_px, 1),
-            "SL": round(sl_px, 1),
-            "TP": round(tp_px, 1),
-            "Result": "TP_2.5R",
-            "Pts": round(pts, 1),
-            "PnL ($)": round(pnl, 2),
-            "Balance ($)": round(bal, 2),
-        })
+        record_close(i, "TP_2.5R", sl_dist * RR_MULT)
         in_pos = False
       continue
 
@@ -295,7 +308,7 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
           tp_px = ep - (d_use * RR_MULT)
           sl_dist = d_use
 
-  return pd.DataFrame(logs), bal
+  return pd.DataFrame(logs), bal, max_dd_pts, max_dd_usd
 
 
 if run_btn:
@@ -306,7 +319,7 @@ if run_btn:
     st.error(f"Data load nathi thayo: {info_msg}")
     st.stop()
 
-  res, end_bal = run_backtest(
+  res, end_bal, max_dd_pts, max_dd_usd = run_backtest(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -324,21 +337,15 @@ if run_btn:
     st.stop()
 
   wins = int((res["Pts"] > 0).sum())
-  c1, c2, c3, c4 = st.columns(4)
+  c1, c2, c3, c4, c5 = st.columns(5)
   c1.metric("Total Trades", len(res))
   c2.metric("Win Rate %", round(wins / len(res) * 100, 1))
   c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
-  c4.metric("Final Balance ($)", round(end_bal, 2))
+  c4.metric("Max Drawdown (Pts)", round(max_dd_pts, 1))
+  c5.metric("Max Drawdown ($)", round(max_dd_usd, 2))
 
-  yr_rows = []
-  for yr, grp in res.groupby("Year"):
-    w = int((grp["Pts"] > 0).sum())
-    yr_rows.append({
-        "Year": yr,
-        "Trades": len(grp),
-        "Win %": round(w / len(grp) * 100, 1),
-        "Net Pts": round(float(grp["Pts"].sum()), 1),
-    })
-  st.subheader("Year-wise Summary")
-  st.dataframe(pd.DataFrame(yr_rows), hide_index=True, use_container_width=True)
+  st.subheader("Cumulative Points Curve")
+  st.line_chart(res.set_index("Time")["Cum Pts"])
+
+  st.subheader("Recent Trade Log")
   st.dataframe(res.drop(columns=["Year"]).tail(50), hide_index=True, use_container_width=True)
