@@ -3,18 +3,18 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="BTC 5Y 15m FVG+Fib -> 3m Entry", layout="wide")
-st.title("BTCUSDT — 5-Year Test (15m 200 EMA & 15m FVG + 0.5 Fib -> 3m Entry, 1:2.5 RR)")
+st.set_page_config(page_title="BTC 5Y 15m FVG+Fib Debug", layout="wide")
+st.title("BTCUSDT — 5-Year Test (15m 200 EMA & FVG + 0.5 Fib -> 3m Entry)")
 
 EMA_LEN = 200
 RR_MULT = 2.5
 
 years_opt = st.selectbox("Backtest Period (Years)", [1, 2, 3, 5], index=3)
 max_bars = st.slider("Max 3m Bars (Speed vs Depth)", 4000, 25000, 12000, step=2000)
-m15_fvg_win = st.slider("15m FVG & Swing Lookback (bars)", 6, 30, 15, step=1)
-fib_tol = st.slider("15m 0.5 Fib Tolerance (pts)", 50, 1200, 350, step=25)
-min_sl = st.number_input("Min SL (pts)", min_value=50.0, value=150.0, step=50.0)
-max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=1200.0, step=50.0)
+m15_fvg_win = st.slider("15m FVG & Swing Lookback (bars)", 6, 40, 25, step=1)
+fib_tol = st.slider("15m 0.5 Fib Tolerance (pts)", 50, 3000, 1200, step=50)
+min_sl = st.number_input("Min SL (pts)", min_value=10.0, value=50.0, step=20.0)
+max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=2000.0, step=50.0)
 cap_start = st.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
 qty_btc = st.number_input("Qty (BTC)", min_value=0.001, value=0.1, step=0.01)
 run_btn = st.button("Run 5-Year BTC Test", type="primary")
@@ -71,8 +71,6 @@ def build_m15_fvg_fib_map(df, fvg_win):
   l_arr = m15["l"].tolist()
   up_arr = m15["up_bias"].tolist()
 
-  # Map each 15m bar (using only completed prior 15m bars) to:
-  # (up_bias, has_fvg, fib_05, swing_sl_ref)
   ctx_map = {}
   for j in range(max(4, fvg_win + 2), len(m15)):
     bias_val = up_arr[j]
@@ -82,7 +80,6 @@ def build_m15_fvg_fib_map(df, fvg_win):
     win_start = max(2, j - fvg_win)
 
     if up_f:
-      # Look for most recent 15m Bullish FVG in [win_start, j-1]
       fvg_k = None
       for k in range(j - 1, win_start - 1, -1):
         if h_arr[k - 2] < l_arr[k]:
@@ -96,7 +93,6 @@ def build_m15_fvg_fib_map(df, fvg_win):
         fib_05 = sw_l + 0.5 * (sw_h - sw_l)
         ctx_map[pd.Timestamp(ts_list[j])] = (True, True, fib_05, sw_l)
     else:
-      # Look for most recent 15m Bearish FVG in [win_start, j-1]
       fvg_k = None
       for k in range(j - 1, win_start - 1, -1):
         if l_arr[k - 2] > h_arr[k]:
@@ -114,44 +110,52 @@ def build_m15_fvg_fib_map(df, fvg_win):
 
 
 def check_3m_buy_pattern(i, o, h, l, c, fib_05, sw_l, tol):
-  # Pure 3m pattern (no 3m FVG): 1st green + 3 consecutive red, then break 1st green high
   if i < 6:
-    return None
+    return None, False
   g_idx = i - 4
   r1, r2, r3 = i - 3, i - 2, i - 1
   if not (c[g_idx] > o[g_idx] and c[r1] < o[r1] and c[r2] < o[r2] and c[r3] < o[r3]):
-    return None
+    return None, False
   near_15m_fib = (
       abs(float(np.min(l[g_idx : i + 1])) - fib_05) <= tol
       or abs(float(c[r3]) - fib_05) <= tol
   )
-  if near_15m_fib and h[i] > h[g_idx]:
+  if not near_15m_fib:
+    return None, True
+  if h[i] > h[g_idx]:
     sl_ref = min(sw_l, float(np.min(l[g_idx : i])))
-    return float(h[g_idx]), float(sl_ref)
-  return None
+    return (float(h[g_idx]), float(sl_ref)), True
+  return None, True
 
 
 def check_3m_sell_pattern(i, o, h, l, c, fib_05, sw_h, tol):
-  # Pure 3m pattern (no 3m FVG): 1st red + 3 consecutive green, then break 1st red low
   if i < 6:
-    return None
+    return None, False
   r_idx = i - 4
   g1, g2, g3 = i - 3, i - 2, i - 1
   if not (c[r_idx] < o[r_idx] and c[g1] > o[g1] and c[g2] > o[g2] and c[g3] > o[g3]):
-    return None
+    return None, False
   near_15m_fib = (
       abs(float(np.max(h[r_idx : i + 1])) - fib_05) <= tol
       or abs(float(c[g3]) - fib_05) <= tol
   )
-  if near_15m_fib and l[i] < l[r_idx]:
+  if not near_15m_fib:
+    return None, True
+  if l[i] < l[r_idx]:
     sl_ref = max(sw_h, float(np.max(h[r_idx : i])))
-    return float(l[r_idx]), float(sl_ref)
-  return None
+    return (float(l[r_idx]), float(sl_ref)), True
+  return None, True
 
 
-def run_5y_btc_15m_fvg_only(df, fvg_win, tol, sl_min, sl_max, start_bal, qty):
+def run_5y_btc_debug(df, fvg_win, tol, sl_min, sl_max, start_bal, qty):
+  stats = {
+      "bars_with_15m_fvg": 0,
+      "3m_candle_patterns": 0,
+      "near_05_fib_patterns": 0,
+      "skipped_min_sl": 0,
+  }
   if df is None or len(df) < max(fvg_win * 5, 30):
-    return pd.DataFrame(), float(start_bal)
+    return pd.DataFrame(), float(start_bal), stats
 
   ctx_map = build_m15_fvg_fib_map(df, fvg_win)
   o = df["o"].tolist()
@@ -214,13 +218,17 @@ def run_5y_btc_15m_fvg_only(df, fvg_win, tol, sl_min, sl_max, start_bal, qty):
     if ctx is None:
       continue
     up_bias, has_15m_fvg, fib_05, sw_ref = ctx
-
-    # Skip trade completely if there is NO 15m FVG
     if not has_15m_fvg:
       continue
+    stats["bars_with_15m_fvg"] += 1
 
     if up_bias:
-      sig = check_3m_buy_pattern(i, o, h, l, c, fib_05, sw_ref, tol)
+      g_idx, r1, r2, r3 = i - 4, i - 3, i - 2, i - 1
+      if c[g_idx] > o[g_idx] and c[r1] < o[r1] and c[r2] < o[r2] and c[r3] < o[r3]:
+        stats["3m_candle_patterns"] += 1
+      sig, fib_ok = check_3m_buy_pattern(i, o, h, l, c, fib_05, sw_ref, tol)
+      if fib_ok:
+        stats["near_05_fib_patterns"] += 1
       if sig is not None:
         ep, raw_sl = sig
         raw_d = ep - raw_sl
@@ -231,8 +239,15 @@ def run_5y_btc_15m_fvg_only(df, fvg_win, tol, sl_min, sl_max, start_bal, qty):
           sl_px = ep - d_use
           tp_px = ep + (d_use * RR_MULT)
           sl_dist = d_use
+        else:
+          stats["skipped_min_sl"] += 1
     else:
-      sig = check_3m_sell_pattern(i, o, h, l, c, fib_05, sw_ref, tol)
+      r_idx, g1, g2, g3 = i - 4, i - 3, i - 2, i - 1
+      if c[r_idx] < o[r_idx] and c[g1] > o[g1] and c[g2] > o[g2] and c[g3] > o[g3]:
+        stats["3m_candle_patterns"] += 1
+      sig, fib_ok = check_3m_sell_pattern(i, o, h, l, c, fib_05, sw_ref, tol)
+      if fib_ok:
+        stats["near_05_fib_patterns"] += 1
       if sig is not None:
         ep, raw_sl = sig
         raw_d = raw_sl - ep
@@ -243,13 +258,15 @@ def run_5y_btc_15m_fvg_only(df, fvg_win, tol, sl_min, sl_max, start_bal, qty):
           sl_px = ep + d_use
           tp_px = ep - (d_use * RR_MULT)
           sl_dist = d_use
+        else:
+          stats["skipped_min_sl"] += 1
 
-  return pd.DataFrame(logs), bal
+  return pd.DataFrame(logs), bal, stats
 
 
 if run_btn:
   df = generate_5y_btc_3m(int(years_opt), int(max_bars))
-  res, end_bal = run_5y_btc_15m_fvg_only(
+  res, end_bal, dbg = run_5y_btc_debug(
       df,
       int(m15_fvg_win),
       int(fib_tol),
@@ -259,10 +276,10 @@ if run_btn:
       float(qty_btc),
   )
   st.caption(
-      f"Period: {years_opt} Years ({df['dt'].min().strftime('%Y-%m-%d')} to {df['dt'].max().strftime('%Y-%m-%d')}) | FVG & Fib TF: 15m Only | Entry TF: 3m | Bars: {len(df)}"
+      f"15m FVG Bars: {dbg['bars_with_15m_fvg']} | 3m Patterns: {dbg['3m_candle_patterns']} | Near 0.5 Fib: {dbg['near_05_fib_patterns']} | Skipped (<Min SL): {dbg['skipped_min_sl']}"
   )
   if res.empty:
-    st.warning("Aa 5-year test ma 15m FVG + 0.5 Fib na trades malya nathi. 15m 0.5 Fib Tolerance ke FVG Lookback adjust kari juo.")
+    st.warning("Haju 0 trades malya che. Upar ni debug counts ma joi lo ke kai sankhya 0 ke khub ochi che.")
     st.stop()
 
   wins = int((res["Pts"] > 0).sum())
@@ -281,8 +298,6 @@ if run_btn:
         "Win %": round(w / len(grp) * 100, 1),
         "Net Pts": round(float(grp["Pts"].sum()), 1),
     })
-  st.subheader("Year-wise Summary (BTC — 15m FVG & Fib Only)")
+  st.subheader("Year-wise Summary")
   st.dataframe(pd.DataFrame(yr_summary), hide_index=True, use_container_width=True)
-
-  st.subheader("Recent Trade Log")
   st.dataframe(res.drop(columns=["Year"]).tail(50), hide_index=True, use_container_width=True)
