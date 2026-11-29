@@ -3,12 +3,10 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Backtest — Fees & Slippage (24/7)", layout="wide")
-st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (Partial TP + Fees & Slippage, 24/7)")
+st.set_page_config(page_title="BTC Backtest — 1:2 Target", layout="wide")
+st.title("BTCUSDT — 15m FVG & 0.5 Fib + 3m Pattern (1:2 Target + Fees & Slippage)")
 
-RR_1 = 1.0
-RR_2 = 2.0
-RR_3 = 2.5
+TARGET_RR = 2.0
 
 years_opt = st.selectbox("Target History (Years)", [1, 2, 3, 5], index=3)
 chunk_days = st.slider("Fetch Chunk Size (Days)", 7, 30, 15, step=1)
@@ -246,7 +244,7 @@ def calc_streak_and_dd_days(logs_df: pd.DataFrame):
   return max_loss_streak, round(max_streak_days, 1), round(max_dd_days, 1)
 
 
-def run_partial_backtest(
+def run_backtest_1_to_2(
     df: pd.DataFrame,
     fvg_win: int,
     buf_pct: float,
@@ -284,18 +282,14 @@ def run_partial_backtest(
   entry_px = 0.0
   exec_entry_px = 0.0
   sl_px = 0.0
-  sl_dist = 0.0
-  rem_qty = 0.0
-  booked_1 = False
-  booked_2 = False
+  tp_px = 0.0
 
   fee_rate = float(fee_pct) / 100.0
   slip_val = float(slip_pts)
+  trade_qty = float(qty)
 
-  def record_leg(idx_i, leg_lbl, exit_px_raw, leg_qty):
-    nonlocal bal, peak_bal, max_dd_usd, cum_pnl, peak_pnl, max_dd_pnl, total_fees_paid
-    if leg_qty <= 0:
-      return
+  def close_trade(idx_i, exit_lbl, exit_px_raw):
+    nonlocal bal, peak_bal, max_dd_usd, cum_pnl, peak_pnl, max_dd_pnl, total_fees_paid, in_pos
     if side == "BUY":
       eff_exit = float(exit_px_raw) - slip_val
       raw_pts = eff_exit - exec_entry_px
@@ -303,13 +297,13 @@ def run_partial_backtest(
       eff_exit = float(exit_px_raw) + slip_val
       raw_pts = exec_entry_px - eff_exit
 
-    gross_pnl = raw_pts * leg_qty
-    leg_fee = ((exec_entry_px * leg_qty) + (eff_exit * leg_qty)) * fee_rate
-    net_leg_pnl = gross_pnl - leg_fee
+    gross_pnl = raw_pts * trade_qty
+    trade_fee = ((exec_entry_px * trade_qty) + (eff_exit * trade_qty)) * fee_rate
+    net_pnl = gross_pnl - trade_fee
 
-    total_fees_paid += leg_fee
-    bal += net_leg_pnl
-    cum_pnl += net_leg_pnl
+    total_fees_paid += trade_fee
+    bal += net_pnl
+    cum_pnl += net_pnl
 
     if bal > peak_bal:
       peak_bal = bal
@@ -323,17 +317,20 @@ def run_partial_backtest(
     if dd_pnl > max_dd_pnl:
       max_dd_pnl = dd_pnl
 
+    in_pos = False
+
     logs.append({
         "_dt": dt_list[idx_i],
         "Time": dt_str[idx_i],
         "Side": side,
-        "Qty": round(leg_qty, 4),
+        "Qty": round(trade_qty, 4),
         "Entry": round(exec_entry_px, 1),
         "SL": round(sl_px, 1),
-        "Leg": leg_lbl,
+        "TP (1:2)": round(tp_px, 1),
+        "Exit": exit_lbl,
         "Pts": round(raw_pts, 1),
-        "Fee ($)": round(leg_fee, 2),
-        "Net PnL ($)": round(net_leg_pnl, 2),
+        "Fee ($)": round(trade_fee, 2),
+        "Net PnL ($)": round(net_pnl, 2),
         "Cum PnL ($)": round(cum_pnl, 2),
         "DD ($)": round(dd_usd, 2),
         "Balance ($)": round(bal, 2),
@@ -342,95 +339,19 @@ def run_partial_backtest(
   for i in range(8, len(df)):
     if in_pos:
       if side == "BUY":
-        tp1_px = entry_px + sl_dist * RR_1
-        tp2_px = entry_px + sl_dist * RR_2
-        tp3_px = entry_px + sl_dist * RR_3
-
-        if l[i] <= sl_px and rem_qty > 0:
-          record_leg(i, "SL", sl_px, rem_qty)
-          rem_qty = 0.0
-          in_pos = False
+        if l[i] <= sl_px:
+          close_trade(i, "SL", sl_px)
           continue
-
-        if h[i] >= tp3_px and rem_qty > 0:
-          if not booked_1:
-            q1 = min(qty * 0.50, rem_qty)
-            record_leg(i, "TP_1R_50%", tp1_px, q1)
-            rem_qty -= q1
-            booked_1 = True
-          if not booked_2:
-            q2 = min(qty * 0.25, rem_qty)
-            record_leg(i, "TP_2R_25%", tp2_px, q2)
-            rem_qty -= q2
-            booked_2 = True
-          if rem_qty > 0:
-            record_leg(i, "TP_2.5R_25%", tp3_px, rem_qty)
-            rem_qty = 0.0
-          in_pos = False
+        if h[i] >= tp_px:
+          close_trade(i, "TP_1:2", tp_px)
           continue
-
-        if (not booked_2) and h[i] >= tp2_px and rem_qty > 0:
-          if not booked_1:
-            q1 = min(qty * 0.50, rem_qty)
-            record_leg(i, "TP_1R_50%", tp1_px, q1)
-            rem_qty -= q1
-            booked_1 = True
-          q2 = min(qty * 0.25, rem_qty)
-          record_leg(i, "TP_2R_25%", tp2_px, q2)
-          rem_qty -= q2
-          booked_2 = True
-
-        if (not booked_1) and h[i] >= tp1_px and rem_qty > 0:
-          q1 = min(qty * 0.50, rem_qty)
-          record_leg(i, "TP_1R_50%", tp1_px, q1)
-          rem_qty -= q1
-          booked_1 = True
-
       else:
-        tp1_px = entry_px - sl_dist * RR_1
-        tp2_px = entry_px - sl_dist * RR_2
-        tp3_px = entry_px - sl_dist * RR_3
-
-        if h[i] >= sl_px and rem_qty > 0:
-          record_leg(i, "SL", sl_px, rem_qty)
-          rem_qty = 0.0
-          in_pos = False
+        if h[i] >= sl_px:
+          close_trade(i, "SL", sl_px)
           continue
-
-        if l[i] <= tp3_px and rem_qty > 0:
-          if not booked_1:
-            q1 = min(qty * 0.50, rem_qty)
-            record_leg(i, "TP_1R_50%", tp1_px, q1)
-            rem_qty -= q1
-            booked_1 = True
-          if not booked_2:
-            q2 = min(qty * 0.25, rem_qty)
-            record_leg(i, "TP_2R_25%", tp2_px, q2)
-            rem_qty -= q2
-            booked_2 = True
-          if rem_qty > 0:
-            record_leg(i, "TP_2.5R_25%", tp3_px, rem_qty)
-            rem_qty = 0.0
-          in_pos = False
+        if l[i] <= tp_px:
+          close_trade(i, "TP_1:2", tp_px)
           continue
-
-        if (not booked_2) and l[i] <= tp2_px and rem_qty > 0:
-          if not booked_1:
-            q1 = min(qty * 0.50, rem_qty)
-            record_leg(i, "TP_1R_50%", tp1_px, q1)
-            rem_qty -= q1
-            booked_1 = True
-          q2 = min(qty * 0.25, rem_qty)
-          record_leg(i, "TP_2R_25%", tp2_px, q2)
-          rem_qty -= q2
-          booked_2 = True
-
-        if (not booked_1) and l[i] <= tp1_px and rem_qty > 0:
-          q1 = min(qty * 0.50, rem_qty)
-          record_leg(i, "TP_1R_50%", tp1_px, q1)
-          rem_qty -= q1
-          booked_1 = True
-
       continue
 
     pair = setup_map.get(m15_keys[i])
@@ -451,10 +372,7 @@ def run_partial_backtest(
           entry_px = ep
           exec_entry_px = ep + slip_val
           sl_px = ep - d_use
-          sl_dist = d_use
-          rem_qty = float(qty)
-          booked_1 = False
-          booked_2 = False
+          tp_px = ep + d_use * TARGET_RR
 
     if (not opened) and (sell_setup is not None):
       fib_05_s, sw_h_s = sell_setup
@@ -468,10 +386,7 @@ def run_partial_backtest(
           entry_px = ep
           exec_entry_px = ep - slip_val
           sl_px = ep + d_use
-          sl_dist = d_use
-          rem_qty = float(qty)
-          booked_1 = False
-          booked_2 = False
+          tp_px = ep - d_use * TARGET_RR
 
   out_df = pd.DataFrame(logs)
   max_ls, max_ls_days, max_dd_days = calc_streak_and_dd_days(out_df)
@@ -495,7 +410,7 @@ if run_btn:
       max_ls_days,
       max_dd_days,
       total_fees_paid,
-  ) = run_partial_backtest(
+  ) = run_backtest_1_to_2(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -511,19 +426,19 @@ if run_btn:
   )
 
   if res.empty:
-    st.warning("Aa data ma koi closed trade leg malya nathi.")
+    st.warning("Aa data ma koi closed trade malya nathi.")
     st.stop()
 
   wins = int((res["Net PnL ($)"] > 0).sum())
   c1, c2, c3, c4, c5 = st.columns(5)
-  c1.metric("Total Legs", len(res))
-  c2.metric("Win Legs %", round(wins / len(res) * 100, 1))
+  c1.metric("Total Trades", len(res))
+  c2.metric("Win Rate %", round(wins / len(res) * 100, 1))
   c3.metric("Net PnL ($)", round(float(res["Net PnL ($)"].sum()), 2))
   c4.metric("Final Balance ($)", round(end_bal, 2))
   c5.metric("Max Drawdown ($)", round(max_dd_usd, 2))
 
   d1, d2, d3, d4 = st.columns(4)
-  d1.metric("Max Loss Streak (Legs)", max_ls)
+  d1.metric("Max Loss Streak (Trades)", max_ls)
   d2.metric("Max Loss Streak (Days)", max_ls_days)
   d3.metric("Max DD Duration (Days)", max_dd_days)
   d4.metric("Total Fees ($)", round(total_fees_paid, 2))
@@ -531,5 +446,5 @@ if run_btn:
   st.subheader("Cumulative PnL Curve ($)")
   st.line_chart(res.set_index("Time")["Cum PnL ($)"])
 
-  st.subheader("Partial Booking Trade Log")
+  st.subheader("1:2 Target Trade Log")
   st.dataframe(res.drop(columns=["_dt"]).tail(60), hide_index=True, use_container_width=True)
