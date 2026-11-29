@@ -3,7 +3,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC 5Y Delta Backtest + Max DD", layout="wide")
+st.set_page_config(page_title="BTC Backtest — Loss Streak & DD Days", layout="wide")
 st.title("BTCUSDT — 15m 200 EMA & 0.5 Fib + 3m Pattern (1:2.5 RR)")
 
 EMA_LEN = 200
@@ -126,18 +126,26 @@ def build_m15_setup_map(df: pd.DataFrame, fvg_win: int):
   )
   m15["ema200"] = m15["c"].ewm(span=EMA_LEN, adjust=False).mean()
   m15["up_bias"] = (m15["c"] > m15["ema200"]).shift(1)
+  m15["ema_ref"] = m15["ema200"].shift(1)
+
+  latest_ema = float(m15["ema200"].iloc[-1]) if len(m15) > 0 else 0.0
+  latest_close = float(m15["c"].iloc[-1]) if len(m15) > 0 else 0.0
+  latest_bias = "BULLISH" if latest_close > latest_ema else "BEARISH"
 
   ts_list = m15.index.tolist()
   h_arr = m15["h"].tolist()
   l_arr = m15["l"].tolist()
   up_arr = m15["up_bias"].tolist()
+  ema_arr = m15["ema_ref"].tolist()
 
   setup_map = {}
   for j in range(max(4, fvg_win + 2), len(m15)):
     b_val = up_arr[j]
-    if pd.isna(b_val):
+    ema_val = ema_arr[j]
+    if pd.isna(b_val) or pd.isna(ema_val):
       continue
     up_f = bool(b_val)
+    ema_f = float(ema_val)
     start_k = max(2, j - fvg_win)
 
     if up_f:
@@ -147,12 +155,12 @@ def build_m15_setup_map(df: pd.DataFrame, fvg_win: int):
           fvg_idx = k
           break
       if fvg_idx is None:
-        setup_map[pd.Timestamp(ts_list[j])] = (True, False, 0.0, 0.0)
+        setup_map[pd.Timestamp(ts_list[j])] = (True, False, 0.0, 0.0, ema_f)
       else:
         sw_l = float(min(l_arr[max(0, fvg_idx - 3) : fvg_idx + 1]))
         sw_h = float(max(h_arr[fvg_idx:j]))
         fib_05 = sw_l + 0.5 * (sw_h - sw_l)
-        setup_map[pd.Timestamp(ts_list[j])] = (True, True, fib_05, sw_l)
+        setup_map[pd.Timestamp(ts_list[j])] = (True, True, fib_05, sw_l, ema_f)
     else:
       fvg_idx = None
       for k in range(j - 1, start_k - 1, -1):
@@ -160,14 +168,14 @@ def build_m15_setup_map(df: pd.DataFrame, fvg_win: int):
           fvg_idx = k
           break
       if fvg_idx is None:
-        setup_map[pd.Timestamp(ts_list[j])] = (False, False, 0.0, 0.0)
+        setup_map[pd.Timestamp(ts_list[j])] = (False, False, 0.0, 0.0, ema_f)
       else:
         sw_h = float(max(h_arr[max(0, fvg_idx - 3) : fvg_idx + 1]))
         sw_l = float(min(l_arr[fvg_idx:j]))
         fib_05 = sw_h - 0.5 * (sw_h - sw_l)
-        setup_map[pd.Timestamp(ts_list[j])] = (False, True, fib_05, sw_h)
+        setup_map[pd.Timestamp(ts_list[j])] = (False, True, fib_05, sw_h, ema_f)
 
-  return setup_map
+  return setup_map, latest_ema, latest_close, latest_bias
 
 
 def check_buy_3m(i, o, h, l, c, fib_05, sw_l, buf_pct):
@@ -202,15 +210,59 @@ def check_sell_3m(i, o, h, l, c, fib_05, sw_h, buf_pct):
   return None
 
 
+def calc_streak_and_dd_days(logs_df: pd.DataFrame):
+  if logs_df.empty:
+    return 0, 0.0, 0.0
+
+  cur_loss_streak = 0
+  max_loss_streak = 0
+  cur_streak_start = None
+  max_streak_days = 0.0
+
+  peak_pts = 0.0
+  peak_dt = None
+  max_dd_days = 0.0
+
+  for _, row in logs_df.iterrows():
+    dt_val = row["_dt"]
+    pts_val = float(row["Pts"])
+    cum_pts = float(row["Cum Pts"])
+
+    if pts_val < 0:
+      if cur_loss_streak == 0:
+        cur_streak_start = dt_val
+      cur_loss_streak += 1
+      if cur_loss_streak > max_loss_streak:
+        max_loss_streak = cur_loss_streak
+      if cur_streak_start is not None:
+        s_days = (dt_val - cur_streak_start).total_seconds() / 86400.0
+        if s_days > max_streak_days:
+          max_streak_days = s_days
+    else:
+      cur_loss_streak = 0
+      cur_streak_start = None
+
+    if peak_dt is None or cum_pts >= peak_pts:
+      peak_pts = cum_pts
+      peak_dt = dt_val
+    else:
+      d_days = (dt_val - peak_dt).total_seconds() / 86400.0
+      if d_days > max_dd_days:
+        max_dd_days = d_days
+
+  return max_loss_streak, round(max_streak_days, 1), round(max_dd_days, 1)
+
+
 def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, sl_max: float, start_bal: float, qty: float):
   if df is None or len(df) < max(fvg_win * 5, 30):
-    return pd.DataFrame(), float(start_bal), 0.0, 0.0
+    return pd.DataFrame(), float(start_bal), 0.0, 0.0, 0.0, 0.0, "N/A", 0, 0.0, 0.0
 
-  setup_map = build_m15_setup_map(df, fvg_win)
+  setup_map, latest_ema, latest_close, latest_bias = build_m15_setup_map(df, fvg_win)
   o = df["o"].tolist()
   h = df["h"].tolist()
   l = df["l"].tolist()
   c = df["c"].tolist()
+  dt_list = df["dt"].tolist()
   dt_str = df["dt"].dt.strftime("%Y-%m-%d %H:%M").tolist()
   m15_keys = df["dt"].dt.floor("15min").tolist()
 
@@ -229,6 +281,7 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
   sl_px = 0.0
   tp_px = 0.0
   sl_dist = 0.0
+  trade_ema = 0.0
 
   def record_close(idx_i, res_lbl, pts_val):
     nonlocal bal, peak_bal, max_dd_usd, cum_pts, peak_pts, max_dd_pts
@@ -249,9 +302,11 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
       max_dd_pts = dd_pts
 
     logs.append({
+        "_dt": dt_list[idx_i],
         "Time": dt_str[idx_i],
         "Year": dt_str[idx_i][:4],
         "Side": side,
+        "EMA 200": round(trade_ema, 1),
         "Entry": round(entry_px, 1),
         "SL": round(sl_px, 1),
         "TP": round(tp_px, 1),
@@ -279,7 +334,7 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
     info = setup_map.get(m15_keys[i])
     if info is None:
       continue
-    up_bias, has_fvg, fib_05, sw_ref = info
+    up_bias, has_fvg, fib_05, sw_ref, ema_val = info
     if not has_fvg:
       continue
 
@@ -295,6 +350,7 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
           sl_px = ep - d_use
           tp_px = ep + (d_use * RR_MULT)
           sl_dist = d_use
+          trade_ema = ema_val
     else:
       sig = check_sell_3m(i, o, h, l, c, fib_05, sw_ref, buf_pct)
       if sig is not None:
@@ -307,8 +363,22 @@ def run_backtest(df: pd.DataFrame, fvg_win: int, buf_pct: float, sl_min: float, 
           sl_px = ep + d_use
           tp_px = ep - (d_use * RR_MULT)
           sl_dist = d_use
+          trade_ema = ema_val
 
-  return pd.DataFrame(logs), bal, max_dd_pts, max_dd_usd
+  out_df = pd.DataFrame(logs)
+  max_ls, max_ls_days, max_dd_days = calc_streak_and_dd_days(out_df)
+  return (
+      out_df,
+      bal,
+      max_dd_pts,
+      max_dd_usd,
+      latest_ema,
+      latest_close,
+      latest_bias,
+      max_ls,
+      max_ls_days,
+      max_dd_days,
+  )
 
 
 if run_btn:
@@ -319,7 +389,18 @@ if run_btn:
     st.error(f"Data load nathi thayo: {info_msg}")
     st.stop()
 
-  res, end_bal, max_dd_pts, max_dd_usd = run_backtest(
+  (
+      res,
+      end_bal,
+      max_dd_pts,
+      max_dd_usd,
+      latest_ema,
+      latest_close,
+      latest_bias,
+      max_ls,
+      max_ls_days,
+      max_dd_days,
+  ) = run_backtest(
       df,
       int(m15_fvg_win),
       float(zone_buf_pct),
@@ -332,8 +413,13 @@ if run_btn:
       f"{info_msg} | From {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | 3m Bars: {len(df)}"
   )
 
+  m1, m2, m3 = st.columns(3)
+  m1.metric("15m EMA 200", round(latest_ema, 1))
+  m2.metric("Max Loss Streak (Trades)", max_ls)
+  m3.metric("Max Loss Streak (Days)", max_ls_days)
+
   if res.empty:
-    st.warning("Aa data ma koi closed trade malya nathi. 0.5 Fib Zone Buffer (%) vadharine ke Min SL ghatadine juo.")
+    st.warning("Aa data ma koi closed trade malya nathi.")
     st.stop()
 
   wins = int((res["Pts"] > 0).sum())
@@ -342,10 +428,10 @@ if run_btn:
   c2.metric("Win Rate %", round(wins / len(res) * 100, 1))
   c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
   c4.metric("Max Drawdown (Pts)", round(max_dd_pts, 1))
-  c5.metric("Max Drawdown ($)", round(max_dd_usd, 2))
+  c5.metric("Max DD Duration (Days)", max_dd_days)
 
   st.subheader("Cumulative Points Curve")
   st.line_chart(res.set_index("Time")["Cum Pts"])
 
   st.subheader("Recent Trade Log")
-  st.dataframe(res.drop(columns=["Year"]).tail(50), hide_index=True, use_container_width=True)
+  st.dataframe(res.drop(columns=["_dt", "Year"]).tail(50), hide_index=True, use_container_width=True)
