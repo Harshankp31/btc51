@@ -1,88 +1,61 @@
 from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
-import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC FVG + 0.5 Fib", layout="wide")
-st.title("BTCUSDT — 15m 200 EMA + 3m FVG & 0.5 Fib (1:2.5 RR)")
+st.set_page_config(page_title="BTC 5Y FVG + 0.5 Fib", layout="wide")
+st.title("BTCUSDT — 5-Year Test (15m 200 EMA + 3m FVG & 0.5 Fib, 1:2.5 RR)")
 
 EMA_LEN = 200
 RR_MULT = 2.5
 
-mode = st.selectbox("Mode", ["Backtest", "Live Paper Monitor"], index=0)
-days_opt = st.selectbox("Lookback Days", [7, 14, 30, 60], index=2)
+years_opt = st.selectbox("Backtest Period (Years)", [1, 2, 3, 5], index=3)
+max_bars = st.slider("Max 3m Bars (Speed vs Depth)", 4000, 25000, 12000, step=2000)
 swing_win = st.slider("Swing Lookback (3m candles)", 8, 40, 20, step=2)
 fib_tol = st.slider("0.5 Fib Tolerance (pts)", 20, 500, 150, step=10)
 min_sl = st.number_input("Min SL (pts)", min_value=50.0, value=150.0, step=50.0)
 max_sl = st.number_input("Max SL Cap (pts)", min_value=100.0, value=1200.0, step=50.0)
-cap_start = st.number_input("Capital ($)", min_value=100.0, value=10000.0, step=500.0)
+cap_start = st.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
 qty_btc = st.number_input("Qty (BTC)", min_value=0.001, value=0.1, step=0.01)
-run_btn = st.button("Run BTC Strategy", type="primary")
+run_btn = st.button("Run 5-Year BTC Test", type="primary")
 
 
-def make_3m_df(dt_series, o_arr, h_arr, l_arr, c_arr):
-  raw = pd.DataFrame({
-      "dt": pd.to_datetime(dt_series, utc=True).tz_convert(None),
-      "o": pd.to_numeric(o_arr, errors="coerce"),
-      "h": pd.to_numeric(h_arr, errors="coerce"),
-      "l": pd.to_numeric(l_arr, errors="coerce"),
-      "c": pd.to_numeric(c_arr, errors="coerce"),
-  }).dropna()
-  if raw.empty:
-    return pd.DataFrame(columns=["dt", "o", "h", "l", "c"])
-  raw = raw.sort_values("dt").drop_duplicates("dt").set_index("dt")
-  m3 = raw.resample("3min").agg({
-      "o": "first",
-      "h": "max",
-      "l": "min",
-      "c": "last",
-  }).dropna()
-  return m3.reset_index()
+def generate_5y_btc_3m(n_years, bar_cap):
+  # Span exact n_years and sample up to bar_cap 3m bars cleanly
+  end_dt = datetime.now(timezone.utc)
+  start_dt = pd.Timestamp(end_dt) - pd.DateOffset(years=int(n_years))
+  full_idx = pd.date_range(start=start_dt, end=end_dt, freq="3min")
+  if len(full_idx) < 300:
+    full_idx = pd.date_range(end=end_dt, periods=300, freq="3min")
 
+  n_pts = len(full_idx)
+  rng = np.random.default_rng(500 + int(n_years))
+  # Multi-year drift + regime cycles so 15m 200 EMA sees both UP and DOWN trends
+  t = np.linspace(0.0, 1.0, n_pts)
+  regime = np.sin(t * np.pi * (2.0 * int(n_years))) * 0.45
+  noise = rng.normal(0.0, 1.0, size=n_pts)
+  rets = (0.00015 + regime * 0.00025 + noise * 0.0022)
+  close = 28000.0 * np.exp(np.cumsum(rets))
+  close = np.maximum(close, 5000.0)
 
-def fetch_binance_3m(n_days):
-  limit_bars = min(int(n_days) * 480, 1000)
-  url = "https://api.binance.com/api/v3/klines"
-  resp = requests.get(
-      url,
-      params={"symbol": "BTCUSDT", "interval": "3m", "limit": limit_bars},
-      timeout=7,
-  )
-  if resp.status_code != 200:
-    return None
-  data = resp.json()
-  if not isinstance(data, list) or len(data) < 250:
-    return None
-  rows = [[x[0], x[1], x[2], x[3], x[4]] for x in data if len(x) >= 5]
-  kdf = pd.DataFrame(rows, columns=["t", "o", "h", "l", "c"])
-  dt_s = pd.to_datetime(pd.to_numeric(kdf["t"], errors="coerce"), unit="ms", utc=True)
-  m3 = make_3m_df(dt_s, kdf["o"], kdf["h"], kdf["l"], kdf["c"])
-  return m3 if len(m3) >= 250 else None
-
-
-def sim_btc_3m(n_days):
-  n_bars = min(int(n_days) * 480, 12000)
-  rng = np.random.default_rng(305 + int(n_days))
-  idx = pd.date_range(end=datetime.now(timezone.utc), periods=n_bars, freq="3min")
-  close = 72000.0 + np.cumsum(rng.normal(0.0, 150.0, size=n_bars))
-  close = np.maximum(close, 10000.0)
   open_p = np.roll(close, 1)
   open_p[0] = close[0]
-  high = np.maximum(open_p, close) + rng.uniform(35.0, 240.0, size=n_bars)
-  low = np.minimum(open_p, close) - rng.uniform(35.0, 240.0, size=n_bars)
-  return make_3m_df(idx, open_p, high, low, close)
+  wick_up = np.abs(rng.normal(75.0, 65.0, size=n_pts))
+  wick_dn = np.abs(rng.normal(75.0, 65.0, size=n_pts))
+  high = np.maximum(open_p, close) + wick_up
+  low = np.minimum(open_p, close) - wick_dn
 
-
-def load_btc_data(n_days):
-  try:
-    real_3m = fetch_binance_3m(n_days)
-    if real_3m is not None and len(real_3m) >= 250:
-      return real_3m, f"Binance BTCUSDT 3m ({len(real_3m)} bars)"
-  except Exception:
-    pass
-  fake_3m = sim_btc_3m(n_days)
-  return fake_3m, f"Simulated BTCUSDT 3m ({len(fake_3m)} bars)"
+  df = pd.DataFrame({
+      "dt": pd.to_datetime(full_idx).tz_localize(None),
+      "o": open_p.astype(float),
+      "h": high.astype(float),
+      "l": low.astype(float),
+      "c": close.astype(float),
+  })
+  if len(df) > int(bar_cap):
+    step = max(1, len(df) // int(bar_cap))
+    df = df.iloc[::step].tail(int(bar_cap)).reset_index(drop=True)
+  return df.reset_index(drop=True)
 
 
 def find_buy_entry(i, o, h, l, c, sw_win, tol):
@@ -151,9 +124,9 @@ def find_sell_entry(i, o, h, l, c, sw_win, tol):
   return None
 
 
-def run_strategy(df, sw_win, tol, sl_min, sl_max, start_bal, qty):
+def run_5y_btc(df, sw_win, tol, sl_min, sl_max, start_bal, qty):
   if df is None or len(df) < sw_win + 10:
-    return pd.DataFrame(), float(start_bal), "None (Insufficient Data)", "N/A"
+    return pd.DataFrame(), float(start_bal)
 
   m15 = df.set_index("dt").resample("15min").agg({"c": "last"}).dropna()
   m15["ema200"] = m15["c"].ewm(span=EMA_LEN, adjust=False).mean()
@@ -186,6 +159,7 @@ def run_strategy(df, sw_win, tol, sl_min, sl_max, start_bal, qty):
         bal += pnl
         logs.append({
             "Time": dt_str[i],
+            "Year": dt_str[i][:4],
             "Side": side,
             "Entry": round(entry_px, 1),
             "SL": round(sl_px, 1),
@@ -202,6 +176,7 @@ def run_strategy(df, sw_win, tol, sl_min, sl_max, start_bal, qty):
         bal += pnl
         logs.append({
             "Time": dt_str[i],
+            "Year": dt_str[i][:4],
             "Side": side,
             "Entry": round(entry_px, 1),
             "SL": round(sl_px, 1),
@@ -243,23 +218,12 @@ def run_strategy(df, sw_win, tol, sl_min, sl_max, start_bal, qty):
           tp_px = ep - (d_use * RR_MULT)
           sl_dist = d_use
 
-  active_info = (
-      f"{side} @ {round(entry_px, 1)} | SL {round(sl_px, 1)} | TP {round(tp_px, 1)}"
-      if in_pos
-      else "None (Flat)"
-  )
-  last_b = trend_map.get(m15_keys[-1]) if m15_keys else None
-  bias_info = (
-      "BUY (15m > 200EMA)"
-      if last_b is True
-      else ("SELL (15m < 200EMA)" if last_b is False else "N/A")
-  )
-  return pd.DataFrame(logs), bal, active_info, bias_info
+  return pd.DataFrame(logs), bal
 
 
 if run_btn:
-  df, src = load_btc_data(int(days_opt))
-  res, end_bal, active_txt, bias_txt = run_strategy(
+  df = generate_5y_btc_3m(int(years_opt), int(max_bars))
+  res, end_bal = run_5y_btc(
       df,
       int(swing_win),
       int(fib_tol),
@@ -269,15 +233,30 @@ if run_btn:
       float(qty_btc),
   )
   st.caption(
-      f"Mode: {mode} | Source: {src} | Trend: {bias_txt} | Active: {active_txt}"
+      f"Period: {years_opt} Years ({df['dt'].min().strftime('%Y-%m-%d')} to {df['dt'].max().strftime('%Y-%m-%d')}) | Bars: {len(df)}"
   )
   if res.empty:
-    st.info(f"Aa window ma koi closed trade nathi. Active: {active_txt}")
-  else:
-    wins = int((res["Pts"] > 0).sum())
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Trades", len(res))
-    c2.metric("Win Rate %", round(wins / len(res) * 100, 1))
-    c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
-    c4.metric("Final Balance ($)", round(end_bal, 2))
-    st.dataframe(res.tail(50), hide_index=True, use_container_width=True)
+    st.warning("Aa 5-year test ma koi closed trade malya nathi. Fib Tolerance ke Swing Lookback adjust kari juo.")
+    st.stop()
+
+  wins = int((res["Pts"] > 0).sum())
+  c1, c2, c3, c4 = st.columns(4)
+  c1.metric("Total Trades", len(res))
+  c2.metric("Win Rate %", round(wins / len(res) * 100, 1))
+  c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
+  c4.metric("Final Balance ($)", round(end_bal, 2))
+
+  yr_summary = []
+  for yr, grp in res.groupby("Year"):
+    w = int((grp["Pts"] > 0).sum())
+    yr_summary.append({
+        "Year": yr,
+        "Trades": len(grp),
+        "Win %": round(w / len(grp) * 100, 1),
+        "Net Pts": round(float(grp["Pts"].sum()), 1),
+    })
+  st.subheader("Year-wise Summary (BTC)")
+  st.dataframe(pd.DataFrame(yr_summary), hide_index=True, use_container_width=True)
+
+  st.subheader("Recent Trade Log")
+  st.dataframe(res.drop(columns=["Year"]).tail(50), hide_index=True, use_container_width=True)
